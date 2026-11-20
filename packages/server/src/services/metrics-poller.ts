@@ -2,13 +2,15 @@
 // ABOUTME: Writes rows to container_metrics and prunes rows older than 7 days in the same tick.
 
 import { $ } from "bun";
-import { info, debug, error, siteModel, containerMetricModel } from "@keithk/deploy-core";
+import { info, debug, error, siteModel, containerMetricModel, type Site } from "@keithk/deploy-core";
 import { getPrimaryContainerName } from "./site-ops";
 
 const POLL_INTERVAL_MS = 5_000;
 const RETENTION_DAYS = 7;
 
-let intervalId: ReturnType<typeof setInterval> | null = null;
+let timerId: ReturnType<typeof setTimeout> | null = null;
+let running = false;
+let ticking = false;
 
 /**
  * Parse "123.4MiB / 512MiB" style strings from docker stats MemUsage field.
@@ -57,9 +59,27 @@ function parseCpuPct(raw: string): number {
 }
 
 interface DockerStatsJson {
+  Name?: string;
   CPUPerc: string;
   MemUsage: string;
   NetIO: string;
+}
+
+export interface ContainerSample {
+  cpu_pct: number;
+  mem_bytes: number;
+  mem_limit_bytes: number;
+  net_rx_bytes: number;
+  net_tx_bytes: number;
+}
+
+function parseStatsJson(json: DockerStatsJson): ContainerSample {
+  const cpu_pct = parseCpuPct(json.CPUPerc);
+  const memParts = json.MemUsage.split("/").map((s) => s.trim());
+  const mem_bytes = memParts[0] ? parseDockerBytes(memParts[0]) : 0;
+  const mem_limit_bytes = memParts[1] ? parseDockerBytes(memParts[1]) : 0;
+  const [net_rx_bytes, net_tx_bytes] = parseNetIO(json.NetIO);
+  return { cpu_pct, mem_bytes, mem_limit_bytes, net_rx_bytes, net_tx_bytes };
 }
 
 /**
@@ -68,102 +88,173 @@ interface DockerStatsJson {
  */
 export async function sampleContainer(
   containerName: string
-): Promise<{ cpu_pct: number; mem_bytes: number; mem_limit_bytes: number; net_rx_bytes: number; net_tx_bytes: number } | null> {
+): Promise<ContainerSample | null> {
   try {
     const raw = await $`docker stats --no-stream --format '{{json .}}' ${containerName}`.text();
     const trimmed = raw.trim();
     if (!trimmed) return null;
 
     const json: DockerStatsJson = JSON.parse(trimmed);
-
-    const cpu_pct = parseCpuPct(json.CPUPerc);
-
-    // MemUsage is "used / limit"
-    const memParts = json.MemUsage.split("/").map((s) => s.trim());
-    const mem_bytes = memParts[0] ? parseDockerBytes(memParts[0]) : 0;
-    const mem_limit_bytes = memParts[1] ? parseDockerBytes(memParts[1]) : 0;
-
-    const [net_rx_bytes, net_tx_bytes] = parseNetIO(json.NetIO);
-
-    return { cpu_pct, mem_bytes, mem_limit_bytes, net_rx_bytes, net_tx_bytes };
+    return parseStatsJson(json);
   } catch {
     return null;
   }
 }
 
 /**
+ * Sample docker stats for many containers in a single `docker stats` call.
+ * Falls back to empty map if Docker is unreachable; if a container name is missing
+ * and causes batch failure, falls back to per-container sampling in parallel.
+ */
+async function sampleContainersBatch(
+  containerNames: string[]
+): Promise<Map<string, ContainerSample>> {
+  const samples = new Map<string, ContainerSample>();
+  if (containerNames.length === 0) return samples;
+
+  try {
+    const proc = Bun.spawn(
+      ["docker", "stats", "--no-stream", "--format", "{{json .}}", ...containerNames],
+      { stdout: "pipe", stderr: "pipe" }
+    );
+    const [raw, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      proc.exited,
+    ]);
+
+    if (exitCode === 0 && raw.trim()) {
+      for (const line of raw.trim().split("\n")) {
+        if (!line.trim()) continue;
+        try {
+          const json: DockerStatsJson = JSON.parse(line);
+          if (json.Name) {
+            samples.set(json.Name.replace(/^\//, ""), parseStatsJson(json));
+          }
+        } catch {
+          // Skip malformed lines
+        }
+      }
+      return samples;
+    }
+  } catch {
+    // Fall through to per-container fallback
+  }
+
+  // Fallback when one stale/stopped container name causes the batch command to error:
+  // query containers concurrently so a single missing container doesn't drop the others.
+  await Promise.all(
+    containerNames.map(async (name) => {
+      const sample = await sampleContainer(name);
+      if (sample) samples.set(name, sample);
+    })
+  );
+  return samples;
+}
+
+/**
  * One full poll + prune cycle. Exported so tests can call it directly.
  */
 export async function tick(): Promise<void> {
-  debug("MetricsPoller: tick");
-
-  const now = new Date().toISOString();
-  const cutoff = new Date(Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
-
-  let runningSites;
-  try {
-    runningSites = siteModel.findAll().filter((s) => s.status === "running");
-  } catch (err) {
-    error(`MetricsPoller: failed to query sites: ${err}`);
+  if (ticking) {
+    debug("MetricsPoller: skipping overlapping tick");
     return;
   }
-
-  for (const site of runningSites) {
-    let containerName: string;
-    try {
-      containerName = await getPrimaryContainerName(site);
-    } catch (err) {
-      debug(`MetricsPoller: could not resolve container name for ${site.name}: ${err}`);
-      continue;
-    }
-    try {
-      const sample = await sampleContainer(containerName);
-      if (!sample) {
-        debug(`MetricsPoller: no sample for ${containerName} (not running or Docker unavailable)`);
-        continue;
-      }
-
-      containerMetricModel.insert({
-        site_id: site.id,
-        recorded_at: now,
-        ...sample,
-      });
-
-      debug(`MetricsPoller: recorded metrics for ${site.name} cpu=${sample.cpu_pct.toFixed(1)}%`);
-    } catch (err) {
-      error(`MetricsPoller: error sampling ${containerName}: ${err}`);
-      // Continue to next container — one failure must not stop the others
-    }
-  }
-
-  // Prune old rows after inserting new ones
+  ticking = true;
   try {
-    containerMetricModel.pruneOld(cutoff);
-    debug(`MetricsPoller: pruned rows before ${cutoff}`);
-  } catch (err) {
-    error(`MetricsPoller: failed to prune old rows: ${err}`);
+    debug("MetricsPoller: tick");
+
+    const now = new Date().toISOString();
+    const cutoff = new Date(Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+
+    let runningSites: Site[];
+    try {
+      runningSites = siteModel.findAll().filter((s) => s.status === "running");
+    } catch (err) {
+      error(`MetricsPoller: failed to query sites: ${err}`);
+      return;
+    }
+
+    // Resolve container names concurrently
+    const resolved: Array<{ siteId: string; siteName: string; containerName: string }> = [];
+    await Promise.all(
+      runningSites.map(async (site) => {
+        try {
+          const containerName = await getPrimaryContainerName(site);
+          resolved.push({ siteId: site.id, siteName: site.name, containerName });
+        } catch (err) {
+          debug(`MetricsPoller: could not resolve container name for ${site.name}: ${err}`);
+        }
+      })
+    );
+
+    if (resolved.length > 0) {
+      const samples = await sampleContainersBatch(resolved.map((r) => r.containerName));
+      for (const { siteId, siteName, containerName } of resolved) {
+        const sample = samples.get(containerName);
+        if (!sample) {
+          debug(`MetricsPoller: no sample for ${containerName} (not running or Docker unavailable)`);
+          continue;
+        }
+        try {
+          containerMetricModel.insert({
+            site_id: siteId,
+            recorded_at: now,
+            ...sample,
+          });
+          debug(`MetricsPoller: recorded metrics for ${siteName} cpu=${sample.cpu_pct.toFixed(1)}%`);
+        } catch (err) {
+          error(`MetricsPoller: error recording metrics for ${containerName}: ${err}`);
+        }
+      }
+    }
+
+    // Prune old rows after inserting new ones (indexed on recorded_at)
+    try {
+      containerMetricModel.pruneOld(cutoff);
+      debug(`MetricsPoller: pruned rows before ${cutoff}`);
+    } catch (err) {
+      error(`MetricsPoller: failed to prune old rows: ${err}`);
+    }
+  } finally {
+    ticking = false;
   }
+}
+
+function scheduleNextTick(): void {
+  if (!running) return;
+  timerId = setTimeout(async () => {
+    timerId = null;
+    try {
+      await tick();
+    } finally {
+      scheduleNextTick();
+    }
+  }, POLL_INTERVAL_MS);
 }
 
 /**
  * Start the metrics poller. No-op if already running.
  */
 export function startMetricsPoller(): void {
-  if (intervalId !== null) {
+  if (running) {
     debug("MetricsPoller: already running");
     return;
   }
 
+  running = true;
   info(`MetricsPoller: started (sampling every ${POLL_INTERVAL_MS / 1000}s, retaining ${RETENTION_DAYS} days)`);
-  intervalId = setInterval(tick, POLL_INTERVAL_MS);
+  scheduleNextTick();
 }
 
 /**
  * Stop the metrics poller.
  */
 export function stopMetricsPoller(): void {
-  if (intervalId === null) return;
-  clearInterval(intervalId);
-  intervalId = null;
+  if (!running && timerId === null) return;
+  running = false;
+  if (timerId !== null) {
+    clearTimeout(timerId);
+    timerId = null;
+  }
   info("MetricsPoller: stopped");
 }

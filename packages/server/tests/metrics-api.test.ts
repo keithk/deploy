@@ -2,6 +2,7 @@
 // ABOUTME: Validates auth enforcement, site-not-found, and correct sample response shape.
 
 import { describe, test, expect, beforeEach, mock } from "bun:test";
+import { mockModuleScoped } from "./helpers/mock-module";
 
 const SITE_ID = "site-abc";
 
@@ -45,7 +46,7 @@ let mockFindBySite: ReturnType<typeof mock>;
 let mockSiteFindById: ReturnType<typeof mock>;
 let mockSessionFind: ReturnType<typeof mock>;
 
-mock.module("@keithk/deploy-core", () => {
+await mockModuleScoped("@keithk/deploy-core", () => {
   mockFindBySite = mock((_siteId: string, _since: string, _limit?: number) => mockSamples);
   mockSiteFindById = mock((id: string) => (id === SITE_ID ? mockSite : null));
   mockSessionFind = mock((token: string) => (token === "valid-session-token" ? mockSession : null));

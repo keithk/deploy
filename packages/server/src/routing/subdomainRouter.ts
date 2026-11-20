@@ -8,7 +8,7 @@ interface WsProxyData {
 }
 import { siteModel, findSiteForHost } from "@keithk/deploy-core";
 import { ActionRegistry } from "../actions/registry";
-import { join, resolve } from "path";
+import { join, resolve, sep } from "path";
 import { existsSync } from "fs";
 import { proxyRequest } from "../utils/proxy";
 import { checkSiteAccess } from "../middleware/auth";
@@ -27,6 +27,46 @@ function throttledUpdateLastRequest(siteId: string): void {
   }
   lastRequestCache.set(siteId, now);
   siteModel.updateLastRequest(siteId);
+}
+
+/**
+ * Safely resolve a URL pathname inside a base directory, blocking `..`,
+ * double-slash absolute resets (`//etc/passwd`), null bytes, and sibling
+ * directory prefix collisions (`/dir` vs `/dir-other`).
+ */
+export function resolveSafeStaticPath(
+  baseDir: string,
+  pathname: string
+): { path: string } | { error: Response } {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return { error: new Response("Bad Request", { status: 400 }) };
+  }
+
+  if (decoded.includes("\0")) {
+    return { error: new Response("Forbidden", { status: 403 }) };
+  }
+
+  const root = resolve(baseDir);
+  const relativePath = decoded.replace(/^\/+/, "");
+  const resolved = resolve(root, relativePath);
+
+  if (resolved !== root && !resolved.startsWith(root + sep)) {
+    return { error: new Response("Forbidden", { status: 403 }) };
+  }
+
+  return { path: resolved };
+}
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 // Type definition for the routing configuration
@@ -92,54 +132,33 @@ async function handleSiteRequest(
   }
 
   // Handle based on site type
-  if (site.type === "static") {
-    // Serve static files using Bun's built-in file serving
-    const baseDir = resolve(site.path);
-    const filePath = resolve(baseDir, new URL(request.url).pathname.slice(1));
+  if (site.type === "static" || site.type === "static-build") {
+    const baseDir =
+      site.type === "static-build"
+        ? resolve(site.path, site.buildDir || "dist")
+        : resolve(site.path);
 
-    if (!filePath.startsWith(baseDir)) {
-      return new Response("Forbidden", { status: 403 });
+    const safe = resolveSafeStaticPath(baseDir, url.pathname);
+    if ("error" in safe) {
+      return safe.error;
     }
 
+    const filePath = safe.path;
     const fileObj = Bun.file(filePath);
 
     if (await fileObj.exists()) {
       return new Response(fileObj);
-    } else {
-      // Try index.html if the path is a directory
-      const indexPath = join(filePath, "index.html");
-      const indexFile = Bun.file(indexPath);
-
-      if (await indexFile.exists()) {
-        return new Response(indexFile);
-      }
-
-      return new Response("File not found", { status: 404 });
-    }
-  } else if (site.type === "static-build") {
-    // Serve static build files
-    const baseDir = resolve(site.path, site.buildDir || "dist");
-    const filePath = resolve(baseDir, new URL(request.url).pathname.slice(1));
-
-    if (!filePath.startsWith(baseDir)) {
-      return new Response("Forbidden", { status: 403 });
     }
 
-    const fileObj = Bun.file(filePath);
+    // Try index.html if the path is a directory
+    const indexPath = join(filePath, "index.html");
+    const indexFile = Bun.file(indexPath);
 
-    if (await fileObj.exists()) {
-      return new Response(fileObj);
-    } else {
-      // Try index.html if the path is a directory
-      const indexPath = join(filePath, "index.html");
-      const indexFile = Bun.file(indexPath);
-
-      if (await indexFile.exists()) {
-        return new Response(indexFile);
-      }
-
-      return new Response("File not found", { status: 404 });
+    if (await indexFile.exists()) {
+      return new Response(indexFile);
     }
+
+    return new Response("File not found", { status: 404 });
   } else if (site.type === "passthrough") {
     // Use the passthrough handler
     const { createPassthroughHandler } = await import(
@@ -149,20 +168,18 @@ async function handleSiteRequest(
     return handler(request);
   } else if (site.type === "dynamic") {
     try {
-      // Load and execute the dynamic site handler
-      let entryPath = site.entryPoint
-        ? join(site.path, site.entryPoint + ".ts")
-        : join(site.path, "index.ts");
+      // Resolve entry point with .ts -> .js -> .mjs fallback
+      const rawEntry = site.entryPoint || "index";
+      const hasExt = /\.(ts|js|mjs)$/.test(rawEntry);
+      let entryPath = join(site.path, hasExt ? rawEntry : `${rawEntry}.ts`);
 
-      // Check for JS files if TS file doesn't exist
-      if (
-        !entryPath.endsWith(".ts") &&
-        !entryPath.endsWith(".js") &&
-        !entryPath.endsWith(".mjs")
-      ) {
-        const jsPath = entryPath.replace(/\.ts$/, ".js");
-        if (existsSync(jsPath)) {
-          entryPath = jsPath;
+      if (!hasExt && !existsSync(entryPath)) {
+        for (const ext of [".js", ".mjs"]) {
+          const candidate = join(site.path, `${rawEntry}${ext}`);
+          if (existsSync(candidate)) {
+            entryPath = candidate;
+            break;
+          }
         }
       }
 
@@ -202,14 +219,15 @@ async function handleSiteRequest(
  * Extract subdomain from the host header for database-backed routing.
  */
 function extractSubdomain(host: string, projectDomain: string): string | null {
-  const hostNoPort = host.split(":")[0] || "";
+  const hostNoPort = (host.split(":")[0] || "").toLowerCase();
+  const normalizedDomain = projectDomain.toLowerCase();
 
-  if (hostNoPort === projectDomain || hostNoPort === "localhost") {
+  if (hostNoPort === normalizedDomain || hostNoPort === "localhost") {
     return null; // Root domain, no subdomain
   }
 
   const hostLabels = hostNoPort.split(".");
-  const domainLabels = projectDomain.split(".");
+  const domainLabels = normalizedDomain.split(".");
 
   const isDomainMatch =
     domainLabels.length <= hostLabels.length &&
@@ -265,12 +283,15 @@ function generateStatusPage(site: Site): Response {
     message: "This site is in an unknown state.",
   };
 
+  const safeName = escapeHtml(site.name);
+  const safeStatus = escapeHtml(site.status);
+
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${title} - ${site.name}</title>
+  <title>${title} - ${safeName}</title>
   <style>
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -306,7 +327,7 @@ function generateStatusPage(site: Site): Response {
 </head>
 <body>
   <div class="container">
-    <span class="status status-${site.status}">${site.status}</span>
+    <span class="status status-${safeStatus}">${safeStatus}</span>
     <h1>${title}</h1>
     <p>${message}</p>
   </div>
@@ -320,58 +341,57 @@ function generateStatusPage(site: Site): Response {
 }
 
 /**
- * Handle requests using database-backed site lookup.
- * This is the main entry point for subdomain routing with containerized sites.
+ * Serve a resolved database-backed site, enforcing private-site access control,
+ * `/__deploy/status`, sleep/wake lifecycle, and request tracking.
+ * Shared between subdomain/custom-domain routing and root-domain primary site routing.
  */
-export async function handleSubdomainRequest(
+export async function serveDatabaseSite(
   server: Server<WsProxyData>,
   request: Request,
-  projectDomain: string
-): Promise<Response | null> {
-  const host = request.headers.get("host") || "";
-  const hostNoPort = host.split(":")[0] || "";
-
-  // First, check if this is a custom domain for a DB-backed site.
-  // Custom domains don't match the subdomain pattern, so we look them up
-  // explicitly before falling through to subdomain extraction.
-  let site = null;
-  let subdomain = "";
-
-  if (hostNoPort && hostNoPort !== projectDomain && hostNoPort !== "localhost") {
-    // Check if any DB site has this host among its custom_domains
-    const customSite = findSiteForHost(siteModel.findAll(), hostNoPort);
-    if (customSite) {
-      site = customSite;
-      subdomain = customSite.name;
-    }
-  }
-
-  if (!site) {
-    subdomain = extractSubdomain(host, projectDomain) || "";
-
-    if (!subdomain) {
-      return null;
-    }
-
-    // Look up site in database by name (subdomain)
-    site = siteModel.findByName(subdomain);
-  }
-
-  // No DB site owns this host. Returning null (rather than a 404 Response) lets
-  // the caller fall back to filesystem sites without mistaking a site's own 404
-  // for "no such site".
-  if (!site) {
-    return null;
-  }
-
+  site: Site
+): Promise<Response> {
   // Check access for private sites
-  if (!checkSiteAccess(request, subdomain)) {
+  if (!checkSiteAccess(request, site.name)) {
     return new Response("Access denied", { status: 403 });
+  }
+
+  const url = new URL(request.url);
+
+  // If a private site was accessed with a ?share_token= query parameter on a GET request,
+  // set an HttpOnly cookie for this host and redirect to the clean URL so the token isn't
+  // leaked via Referer headers or browser history (and subresources/assets keep working).
+  if (site.visibility === "private" && request.method === "GET") {
+    const shareToken = url.searchParams.get("share_token");
+    if (shareToken) {
+      url.searchParams.delete("share_token");
+      const cleanUrl = url.pathname + (url.search ? url.search : "");
+      const isHttps =
+        url.protocol === "https:" ||
+        request.headers.get("x-forwarded-proto") === "https";
+      const cookieParts = [
+        `deploy_share=${encodeURIComponent(shareToken)}`,
+        "HttpOnly",
+        "Path=/",
+        "SameSite=Lax",
+        "Max-Age=86400",
+      ];
+      if (isHttps) {
+        cookieParts.push("Secure");
+      }
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: cleanUrl || "/",
+          "Set-Cookie": cookieParts.join("; "),
+          "Cache-Control": "no-store",
+        },
+      });
+    }
   }
 
   // Reserved status endpoint polled by the deploy screen. Must come before
   // proxying so it answers on the site's own subdomain in every state.
-  if (new URL(request.url).pathname === "/__deploy/status") {
+  if (url.pathname === "/__deploy/status") {
     return Response.json({ status: site.status });
   }
 
@@ -400,4 +420,51 @@ export async function handleSubdomainRequest(
 
   // Show status page for non-running sites
   return generateStatusPage(site);
+}
+
+/**
+ * Handle requests using database-backed site lookup.
+ * This is the main entry point for subdomain routing with containerized sites.
+ */
+export async function handleSubdomainRequest(
+  server: Server<WsProxyData>,
+  request: Request,
+  projectDomain: string
+): Promise<Response | null> {
+  const host = request.headers.get("host") || "";
+  const hostNoPort = (host.split(":")[0] || "").toLowerCase();
+  const normalizedDomain = projectDomain.toLowerCase();
+
+  // First, check if this is a custom domain for a DB-backed site.
+  // Custom domains don't match the subdomain pattern, so we look them up
+  // explicitly before falling through to subdomain extraction.
+  let site = null;
+
+  if (hostNoPort && hostNoPort !== normalizedDomain && hostNoPort !== "localhost") {
+    // Check if any DB site has this host among its custom_domains
+    const customSite = findSiteForHost(siteModel.findAll(), hostNoPort);
+    if (customSite) {
+      site = customSite;
+    }
+  }
+
+  if (!site) {
+    const subdomain = extractSubdomain(host, normalizedDomain) || "";
+
+    if (!subdomain) {
+      return null;
+    }
+
+    // Look up site in database by name (subdomain)
+    site = siteModel.findByName(subdomain);
+  }
+
+  // No DB site owns this host. Returning null (rather than a 404 Response) lets
+  // the caller fall back to filesystem sites without mistaking a site's own 404
+  // for "no such site".
+  if (!site) {
+    return null;
+  }
+
+  return serveDatabaseSite(server, request, site);
 }

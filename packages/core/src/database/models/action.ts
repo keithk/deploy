@@ -19,10 +19,8 @@ export interface CreateActionData {
  * Action model for managing actions from deployed sites
  */
 export class ActionModel {
-  private db: Database;
-
-  constructor() {
-    this.db = Database.getInstance();
+  private get db(): Database {
+    return Database.getInstance();
   }
 
   /**
@@ -105,10 +103,10 @@ export class ActionModel {
    */
   public updateLastRun(id: string, status: string, message?: string): void {
     const stmt = this.db.prepare(`
-      UPDATE actions SET last_run_at = datetime('now'), last_run_status = ?, last_run_message = ?
+      UPDATE actions SET last_run_at = ?, last_run_status = ?, last_run_message = ?
       WHERE id = ?
     `);
-    stmt.run(status, message || null, id);
+    stmt.run(new Date().toISOString(), status, message || null, id);
   }
 }
 

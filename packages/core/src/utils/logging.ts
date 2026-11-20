@@ -11,10 +11,27 @@ export enum LogLevel {
   DEBUG = 4
 }
 
+function parseLogLevel(raw: string | undefined): LogLevel {
+  if (!raw) return LogLevel.WARN;
+  const trimmed = raw.trim().toUpperCase();
+  const named: Record<string, LogLevel> = {
+    NONE: LogLevel.NONE,
+    ERROR: LogLevel.ERROR,
+    WARN: LogLevel.WARN,
+    WARNING: LogLevel.WARN,
+    INFO: LogLevel.INFO,
+    DEBUG: LogLevel.DEBUG,
+  };
+  if (trimmed in named) return named[trimmed];
+  const parsed = Number.parseInt(trimmed, 10);
+  if (Number.isInteger(parsed) && parsed >= LogLevel.NONE && parsed <= LogLevel.DEBUG) {
+    return parsed as LogLevel;
+  }
+  return LogLevel.WARN;
+}
+
 // Default log level - can be overridden via environment variable
-let currentLogLevel = process.env.LOG_LEVEL
-  ? parseInt(process.env.LOG_LEVEL)
-  : LogLevel.WARN;
+let currentLogLevel = parseLogLevel(process.env.LOG_LEVEL);
 
 /**
  * Set the current log level

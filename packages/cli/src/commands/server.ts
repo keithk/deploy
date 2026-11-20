@@ -247,14 +247,6 @@ export function registerServerCommands(program: Command): void {
 
         info(`Server is now active and ready to handle requests`);
         info(`Logs are being written to: ${logsDir}`);
-
-        // Only handle graceful shutdown in foreground mode
-        if (!isDaemon) {
-          process.on("SIGINT", () => {
-            info("Shutting down server...");
-            process.exit(0);
-          });
-        }
       } catch (err) {
         error("Failed to start server:", err);
         process.exit(1);
@@ -347,12 +339,6 @@ export function registerServerCommands(program: Command): void {
         info(`  - https://[site-name].${domain} (via Caddy)`);
         info(`  - http://[site-name].localhost:${server.port} (direct)`);
         info(`\nIndividual sites will auto-start on their assigned ports when accessed.`);
-
-        // Handle graceful shutdown
-        process.on("SIGINT", () => {
-          info("Shutting down development server...");
-          process.exit(0);
-        });
       } catch (err) {
         error("Failed to start development server:", err);
         process.exit(1);

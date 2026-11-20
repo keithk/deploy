@@ -1,10 +1,94 @@
 // ABOUTME: REST endpoints for inspecting docker-compose files used to create compose-type sites.
 // ABOUTME: Parses pasted YAML or fetches from a URL, returns the services list and primary candidates.
 
+import { lookup } from "dns/promises";
+import { isIP } from "net";
 import { parse as parseYaml } from "yaml";
 
 const MAX_FETCH_BYTES = 256 * 1024;
 const FETCH_TIMEOUT_MS = 10_000;
+const MAX_REDIRECTS = 3;
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const normalized = ip.toLowerCase().replace(/^\[|\]$/g, "");
+  // Handle IPv4-mapped IPv6 addresses like ::ffff:127.0.0.1
+  if (normalized.startsWith("::ffff:")) {
+    const mapped = normalized.slice(7);
+    if (isIP(mapped) === 4) {
+      return isPrivateOrReservedIp(mapped);
+    }
+  }
+
+  const version = isIP(normalized);
+  if (version === 4) {
+    const parts = normalized.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true; // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata 169.254.0.0/16
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+
+  if (version === 6) {
+    if (normalized === "::" || normalized === "::1") return true;
+    if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true; // ULA fc00::/7
+    if (
+      normalized.startsWith("fe8") ||
+      normalized.startsWith("fe9") ||
+      normalized.startsWith("fea") ||
+      normalized.startsWith("feb")
+    ) {
+      return true; // link-local fe80::/10
+    }
+    if (normalized.startsWith("ff")) return true; // multicast
+    return false;
+  }
+
+  return true;
+}
+
+async function assertSafeFetchUrl(parsed: URL): Promise<void> {
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new ComposeError("invalid_yaml", "URL must use http(s)");
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !hostname ||
+    hostname === "localhost" ||
+    hostname.endsWith(".localhost") ||
+    hostname.endsWith(".local") ||
+    hostname.endsWith(".internal")
+  ) {
+    throw new ComposeError("invalid_yaml", "Fetching compose files from private or local addresses is not allowed");
+  }
+
+  if (isIP(hostname) !== 0) {
+    if (isPrivateOrReservedIp(hostname)) {
+      throw new ComposeError("invalid_yaml", "Fetching compose files from private or local IP addresses is not allowed");
+    }
+    return;
+  }
+
+  let addresses: Array<{ address: string }>;
+  try {
+    addresses = await lookup(hostname, { all: true });
+  } catch {
+    throw new ComposeError("invalid_yaml", `Could not resolve hostname: ${hostname}`);
+  }
+
+  if (addresses.length === 0) {
+    throw new ComposeError("invalid_yaml", `Could not resolve hostname: ${hostname}`);
+  }
+  for (const entry of addresses) {
+    if (isPrivateOrReservedIp(entry.address)) {
+      throw new ComposeError("invalid_yaml", "URL resolves to a private or local IP address");
+    }
+  }
+}
 
 interface ComposeService {
   name: string;
@@ -141,34 +225,84 @@ export function parseComposeFile(yamlText: string): ParseResult {
 }
 
 async function fetchComposeFromUrl(url: string): Promise<string> {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    throw new ComposeError("invalid_yaml", "Invalid URL");
-  }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new ComposeError("invalid_yaml", "URL must use http(s)");
-  }
-
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
-    const res = await fetch(url, {
-      signal: ctrl.signal,
-      headers: { accept: "text/yaml, text/plain, */*" },
-    });
-    if (!res.ok) {
-      throw new ComposeError("invalid_yaml", `Fetch returned HTTP ${res.status}`);
+    let currentUrl = url;
+    let res: Response | null = null;
+
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      let parsed: URL;
+      try {
+        parsed = new URL(currentUrl);
+      } catch {
+        throw new ComposeError("invalid_yaml", "Invalid URL");
+      }
+      await assertSafeFetchUrl(parsed);
+
+      res = await fetch(parsed.toString(), {
+        signal: ctrl.signal,
+        redirect: "manual",
+        headers: { accept: "text/yaml, text/plain, */*" },
+      });
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get("location");
+        if (!location) {
+          throw new ComposeError("invalid_yaml", `Fetch returned redirect ${res.status} without Location`);
+        }
+        if (hop === MAX_REDIRECTS) {
+          throw new ComposeError("invalid_yaml", "Too many redirects while fetching compose file");
+        }
+        currentUrl = new URL(location, parsed).toString();
+        continue;
+      }
+      break;
     }
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength > MAX_FETCH_BYTES) {
+
+    if (!res || !res.ok) {
+      throw new ComposeError("invalid_yaml", `Fetch returned HTTP ${res?.status ?? 0}`);
+    }
+
+    const declaredLength = Number(res.headers.get("content-length"));
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_FETCH_BYTES) {
       throw new ComposeError(
         "invalid_yaml",
-        `Compose file is too large (${buf.byteLength} bytes; max ${MAX_FETCH_BYTES})`
+        `Compose file is too large (${declaredLength} bytes; max ${MAX_FETCH_BYTES})`
       );
     }
-    return new TextDecoder("utf-8").decode(buf);
+
+    if (!res.body) {
+      return "";
+    }
+
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_FETCH_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new ComposeError(
+            "invalid_yaml",
+            `Compose file is too large (exceeds max ${MAX_FETCH_BYTES} bytes)`
+          );
+        }
+        chunks.push(value);
+      }
+    }
+
+    const combined = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder("utf-8").decode(combined);
   } finally {
     clearTimeout(t);
   }

@@ -1,9 +1,10 @@
 // ABOUTME: Caddy server management utilities for writing config and reloading.
 // ABOUTME: Provides functions to update Caddyfile and reload Caddy across dev/production.
 
-import { join, resolve } from "path";
+import { mkdirSync, renameSync, rmSync } from "fs";
+import { dirname, join } from "path";
 import { generateCaddyfileContent, generateSimpleCaddyfile } from "./caddyfile";
-import { debug, info, warn, error } from "./logging";
+import { debug, warn } from "./logging";
 
 export interface CaddyConfig {
   domain: string;
@@ -17,6 +18,7 @@ export interface CaddyResult {
   success: boolean;
   message: string;
   caddyfilePath?: string;
+  reloaded?: boolean;
 }
 
 /**
@@ -38,12 +40,14 @@ export async function isCaddyInstalled(): Promise<boolean> {
  */
 export async function isCaddyRunning(): Promise<boolean> {
   try {
-    const proc = Bun.spawn(["pgrep", "caddy"], {
+    const proc = Bun.spawn(["pgrep", "-x", "caddy"], {
       stdio: ["ignore", "pipe", "ignore"],
     });
 
-    const exitCode = await proc.exited;
-    const output = await new Response(proc.stdout).text();
+    const [output, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      proc.exited,
+    ]);
 
     return exitCode === 0 && output.trim().length > 0;
   } catch {
@@ -86,20 +90,42 @@ export async function getDefaultCaddyfilePath(projectRoot?: string): Promise<str
 }
 
 /**
- * Write Caddyfile content to disk
+ * Write Caddyfile content to disk atomically (write temp file, optionally
+ * validate via `caddy validate`, then rename into place).
  */
 export async function writeCaddyfile(
   content: string,
-  path: string
+  path: string,
+  options: { validate?: boolean } = {}
 ): Promise<CaddyResult> {
+  const dir = dirname(path);
+  const tmpPath = `${path}.tmp.${process.pid}.${Date.now()}`;
   try {
-    // Ensure directory exists
-    const dir = path.substring(0, path.lastIndexOf("/"));
-    await Bun.spawn(["mkdir", "-p", dir], {
-      stdio: ["ignore", "ignore", "ignore"],
-    }).exited;
+    if (dir) {
+      mkdirSync(dir, { recursive: true });
+    }
 
-    await Bun.write(path, content);
+    await Bun.write(tmpPath, content);
+
+    if (options.validate && (await isCaddyInstalled())) {
+      const proc = Bun.spawn(
+        ["caddy", "adapt", "--config", tmpPath, "--adapter", "caddyfile"],
+        { stdio: ["ignore", "ignore", "pipe"] }
+      );
+      const [stderr, exitCode] = await Promise.all([
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      if (exitCode !== 0) {
+        rmSync(tmpPath, { force: true });
+        return {
+          success: false,
+          message: `Caddyfile validation failed: ${stderr.trim()}`,
+        };
+      }
+    }
+
+    renameSync(tmpPath, path);
 
     return {
       success: true,
@@ -107,6 +133,11 @@ export async function writeCaddyfile(
       caddyfilePath: path,
     };
   } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
     return {
       success: false,
       message: `Failed to write Caddyfile: ${err instanceof Error ? err.message : String(err)}`,
@@ -121,14 +152,19 @@ export async function reloadCaddy(caddyfilePath?: string): Promise<CaddyResult> 
   if (!(await isCaddyRunning())) {
     return {
       success: true,
+      reloaded: false,
       message: "Caddy is not running, no reload needed",
     };
   }
 
   const configPath = caddyfilePath || (await getDefaultCaddyfilePath());
 
-  // Use systemctl on production Linux
-  if (process.platform === "linux" && (await hasSystemd())) {
+  // Use systemctl only when reloading the system Caddyfile on Linux
+  if (
+    process.platform === "linux" &&
+    (await hasSystemd()) &&
+    configPath === "/etc/caddy/Caddyfile"
+  ) {
     return reloadCaddyProduction();
   }
 
@@ -140,23 +176,28 @@ export async function reloadCaddy(caddyfilePath?: string): Promise<CaddyResult> 
       }
     );
 
-    const exitCode = await proc.exited;
+    const [stderr, exitCode] = await Promise.all([
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
 
     if (exitCode !== 0) {
-      const stderr = await new Response(proc.stderr).text();
       return {
         success: false,
+        reloaded: false,
         message: `Caddy reload failed: ${stderr}`,
       };
     }
 
     return {
       success: true,
+      reloaded: true,
       message: "Caddy configuration reloaded",
     };
   } catch (err) {
     return {
       success: false,
+      reloaded: false,
       message: `Failed to reload Caddy: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
@@ -169,6 +210,7 @@ export async function reloadCaddyProduction(): Promise<CaddyResult> {
   if (!(await hasSystemd())) {
     return {
       success: false,
+      reloaded: false,
       message: "systemd not available, cannot reload production Caddy",
     };
   }
@@ -178,23 +220,28 @@ export async function reloadCaddyProduction(): Promise<CaddyResult> {
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-    const exitCode = await proc.exited;
+    const [stderr, exitCode] = await Promise.all([
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
 
     if (exitCode !== 0) {
-      const stderr = await new Response(proc.stderr).text();
       return {
         success: false,
+        reloaded: false,
         message: `Production Caddy reload failed: ${stderr}`,
       };
     }
 
     return {
       success: true,
+      reloaded: true,
       message: "Production Caddy configuration reloaded",
     };
   } catch (err) {
     return {
       success: false,
+      reloaded: false,
       message: `Failed to reload production Caddy: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
@@ -237,18 +284,18 @@ export async function updateCaddyConfig(
   // Determine output path - use provided path or detect based on environment
   const outputPath = caddyfilePath || (await getDefaultCaddyfilePath());
 
-  // Write the Caddyfile
-  const writeResult = await writeCaddyfile(content, outputPath);
+  // Validate and write the Caddyfile atomically
+  const writeResult = await writeCaddyfile(content, outputPath, { validate: true });
   if (!writeResult.success) {
     return writeResult;
   }
 
   // Reload Caddy if running
   const reloadResult = await reloadCaddy(outputPath);
-  if (!reloadResult.success && reloadResult.message.includes("not running")) {
-    // Not an error if Caddy isn't running
+  if (reloadResult.success && reloadResult.reloaded === false) {
     return {
       success: true,
+      reloaded: false,
       message: `Caddyfile updated at ${outputPath}. Caddy not running, will use new config on next start.`,
       caddyfilePath: outputPath,
     };
@@ -257,6 +304,7 @@ export async function updateCaddyConfig(
   if (!reloadResult.success) {
     return {
       success: false,
+      reloaded: false,
       message: `Caddyfile written but reload failed: ${reloadResult.message}`,
       caddyfilePath: outputPath,
     };
@@ -264,6 +312,7 @@ export async function updateCaddyConfig(
 
   return {
     success: true,
+    reloaded: true,
     message: `Caddyfile updated and Caddy reloaded`,
     caddyfilePath: outputPath,
   };

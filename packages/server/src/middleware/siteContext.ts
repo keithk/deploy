@@ -19,8 +19,9 @@ export function siteContext(sites: SiteConfig[], projectDomain: string) {
     const host = request.headers.get("host") || "";
     let subdomain = "";
 
-    // Remove port if present
-    const hostNoPort = host.split(":")[0] || "";
+    // Remove port if present and normalize host case
+    const hostNoPort = (host.split(":")[0] || "").toLowerCase();
+    const normalizedDomain = projectDomain.toLowerCase();
 
     // First, check if this is a custom domain
     const siteByCustomDomain = sites.find(
@@ -37,11 +38,11 @@ export function siteContext(sites: SiteConfig[], projectDomain: string) {
 
     // Robust subdomain extraction logic
     // e.g. blog.dev.flexi, static-site-1.dev.flexi, dev.flexi, localhost
-    if (hostNoPort === projectDomain || hostNoPort === `localhost`) {
+    if (hostNoPort === normalizedDomain || hostNoPort === `localhost`) {
       subdomain = "";
     } else {
       const hostLabels = hostNoPort.split(".");
-      const domainLabels = projectDomain.split(".");
+      const domainLabels = normalizedDomain.split(".");
       debug(
         `hostLabels: ${JSON.stringify(
           hostLabels

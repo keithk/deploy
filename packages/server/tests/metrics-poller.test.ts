@@ -2,6 +2,7 @@
 // ABOUTME: skips containers where Docker fails, and prunes old rows.
 
 import { describe, test, expect, beforeEach, mock } from "bun:test";
+import { mockModuleScoped } from "./helpers/mock-module";
 
 // ----- recorded calls storage -----
 interface MetricRow {
@@ -49,7 +50,7 @@ const siteModelMock = {
   findAll: mock(() => sitesInDb),
 };
 
-mock.module("@keithk/deploy-core", () => ({
+await mockModuleScoped("@keithk/deploy-core", () => ({
   info: mock(() => {}),
   debug: mock(() => {}),
   error: mock(() => {}),

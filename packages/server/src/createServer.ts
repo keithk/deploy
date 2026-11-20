@@ -6,7 +6,12 @@ import {
   siteContext,
   webhookMiddleware
 } from "./middleware";
-import { setupSubdomainRouting, handleSubdomainRequest } from "./routing";
+import {
+  setupSubdomainRouting,
+  handleSubdomainRequest,
+  serveDatabaseSite,
+  resolveSafeStaticPath,
+} from "./routing";
 import type { Server } from "bun";
 import {
   actionRegistry,
@@ -17,7 +22,22 @@ import {
   executeHook,
   routeManager
 } from "./actions";
-import { debug, info, warn, setLogLevel, LogLevel, settingsModel, siteModel, Database, siteHasDomain, domainMatches } from "@keithk/deploy-core";
+import {
+  debug,
+  info,
+  warn,
+  setLogLevel,
+  LogLevel,
+  settingsModel,
+  siteModel,
+  deploymentModel,
+  sessionModel,
+  shareLinkModel,
+  logModel,
+  Database,
+  siteHasDomain,
+  domainMatches,
+} from "@keithk/deploy-core";
 import { spawn } from "bun";
 import { processManager } from "./utils/process-manager";
 import { isReservedHost } from "./utils/reserved-hosts";
@@ -25,13 +45,33 @@ import { handleApiRequest } from "./api/handlers";
 import { handleAutodeployWebhook } from "./api/autodeploy-webhook";
 import { isPasswordConfigured } from "./api/auth";
 import { startSiteContainer, getPrimaryContainerName } from "./services/site-ops";
-import { validateSession, createSessionCookie, getSessionFromRequest } from "./middleware/auth";
-import { proxyRequest, createWebSocketHandlers } from "./utils/proxy";
+import { validateSession, getSessionFromRequest } from "./middleware/auth";
+import { createWebSocketHandlers } from "./utils/proxy";
 import { join, dirname, resolve } from "path";
 import { fileURLToPath } from "url";
 import { renderDeployScreen } from "./pages/deploy-screen";
 import { startSleepMonitor, stopSleepMonitor } from "./services/sleep-monitor";
 import { startMetricsPoller, stopMetricsPoller } from "./services/metrics-poller";
+
+/**
+ * Resolve the active project domain dynamically from the DB setting first,
+ * falling back to PROJECT_DOMAIN env var and then the local default.
+ */
+function getProjectDomain(): string {
+  return (settingsModel.get("domain") || process.env.PROJECT_DOMAIN || "dev.flexi").toLowerCase();
+}
+
+/**
+ * True when the request arrived directly from loopback without an X-Forwarded-For hop
+ * (e.g. Caddy on-demand TLS check or local systemd/rolling-deploy health probe).
+ */
+function isDirectLoopbackRequest(request: Request, server: Server<unknown>): boolean {
+  if (request.headers.get("x-forwarded-for")) {
+    return false;
+  }
+  const addr = server.requestIP(request)?.address || "";
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
 
 /**
  * Gets the admin dashboard directory path
@@ -64,18 +104,15 @@ function getAdminDir(): string {
 async function serveAdminFile(pathname: string): Promise<Response | null> {
   const adminDir = resolve(getAdminDir());
 
-  // Map paths to files
   let filePath: string;
   if (pathname === "/" || pathname === "") {
     filePath = join(adminDir, "index.html");
   } else {
-    // Remove leading slash and serve the file
-    filePath = resolve(adminDir, pathname.slice(1));
-  }
-
-  // Prevent path traversal outside the admin directory
-  if (!filePath.startsWith(adminDir)) {
-    return new Response("Forbidden", { status: 403 });
+    const safe = resolveSafeStaticPath(adminDir, pathname);
+    if ("error" in safe) {
+      return safe.error;
+    }
+    filePath = safe.path;
   }
 
   const file = Bun.file(filePath);
@@ -114,10 +151,11 @@ function getContentType(filePath: string): string {
  * Checks if a request is for the root domain (no subdomain)
  */
 function isRootDomain(host: string, projectDomain: string): boolean {
-  const hostNoPort = host.split(":")[0] || "";
+  const hostNoPort = (host.split(":")[0] || "").toLowerCase();
+  const normalizedDomain = projectDomain.toLowerCase();
   return (
-    hostNoPort === projectDomain ||
-    hostNoPort === `www.${projectDomain}` ||
+    hostNoPort === normalizedDomain ||
+    hostNoPort === `www.${normalizedDomain}` ||
     hostNoPort === "localhost"
   );
 }
@@ -126,8 +164,8 @@ function isRootDomain(host: string, projectDomain: string): boolean {
  * Checks if a request is for the admin subdomain
  */
 function isAdminSubdomain(host: string, projectDomain: string): boolean {
-  const hostNoPort = host.split(":")[0] || "";
-  return hostNoPort === `admin.${projectDomain}`;
+  const hostNoPort = (host.split(":")[0] || "").toLowerCase();
+  return hostNoPort === `admin.${projectDomain.toLowerCase()}`;
 }
 
 /**
@@ -334,15 +372,16 @@ function renderSetupPage(): string {
 async function handleDomainValidation(request: Request, sites: SiteConfig[]): Promise<Response> {
   try {
     const url = new URL(request.url);
-    const domain = url.searchParams.get('domain');
-    
+    const rawDomain = url.searchParams.get('domain');
+    const domain = rawDomain?.trim().toLowerCase();
+
     if (!domain) {
       return new Response('Domain parameter required', { status: 400 });
     }
-    
+
     debug(`Validating domain for on-demand TLS: ${domain}`);
-    
-    const projectDomain = process.env.PROJECT_DOMAIN || 'dev.flexi';
+
+    const projectDomain = getProjectDomain();
 
     // Control-plane hosts have no site record of their own
     if (isReservedHost(domain, projectDomain)) {
@@ -358,7 +397,7 @@ async function handleDomainValidation(request: Request, sites: SiteConfig[]): Pr
       }
 
       // Check if it matches a subdomain pattern
-      const subdomain = site.subdomain || site.route.replace(/^\//, '');
+      const subdomain = (site.subdomain || site.route.replace(/^\//, '')).toLowerCase();
       if (domain === `${subdomain}.${projectDomain}`) {
         return true;
       }
@@ -374,7 +413,7 @@ async function handleDomainValidation(request: Request, sites: SiteConfig[]): Pr
         return true;
       }
       // Check subdomain pattern
-      return domain === `${site.name}.${projectDomain}`;
+      return domain === `${site.name.toLowerCase()}.${projectDomain}`;
     });
 
     if (isFilesystemSite || isDbSite) {
@@ -391,6 +430,55 @@ async function handleDomainValidation(request: Request, sites: SiteConfig[]): Pr
 }
 
 /**
+ * Check and restart containers marked as running in the database.
+ * Runs asynchronously after HTTP startup so a slow Docker daemon cannot block boot.
+ */
+async function recoverRunningContainers(): Promise<void> {
+  const dbSites = siteModel.findAll();
+  for (const site of dbSites) {
+    if (site.status === "running" && site.container_id) {
+      try {
+        const containerName = await getPrimaryContainerName(site);
+        const checkProc = spawn(["docker", "inspect", "-f", "{{.State.Running}}", containerName], {
+          stdout: "pipe",
+          stderr: "pipe"
+        });
+        const [output] = await Promise.all([
+          new Response(checkProc.stdout).text(),
+          new Response(checkProc.stderr).text(),
+          checkProc.exited,
+        ]);
+
+        if (output.trim() !== "true") {
+          info(`Restarting container for ${site.name} (${containerName})...`);
+          await startSiteContainer(site);
+          info(`Container ${containerName} restarted successfully`);
+        }
+      } catch (err) {
+        warn(`Error checking/restarting container for ${site.name}: ${err}`);
+      }
+    }
+  }
+}
+
+/**
+ * Clean up expired sessions/share links and prune old logs/deployments.
+ */
+function runDatabaseMaintenance(): void {
+  try {
+    sessionModel.deleteExpired();
+    shareLinkModel.deleteExpired();
+    const sites = siteModel.findAll();
+    for (const site of sites) {
+      logModel.pruneOldLogs(site.id, 1000);
+      deploymentModel.pruneOld(site.id, 50);
+    }
+  } catch (err) {
+    warn(`Database maintenance error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
  * Creates and starts the main server, mounting all detected sites.
  * Returns the running Bun server instance.
  */
@@ -398,16 +486,16 @@ export async function createServer({
   mode = "serve",
   rootDir,
   port = parseInt(process.env.PORT || "3000", 10),
-  logLevel = process.env.LOG_LEVEL
-    ? (parseInt(process.env.LOG_LEVEL) as LogLevel)
-    : LogLevel.WARN
+  logLevel
 }: {
   mode?: "serve" | "dev";
   rootDir?: string;
   port?: number;
   logLevel?: LogLevel;
 } = {}): Promise<Server<unknown>> {
-  setLogLevel(logLevel);
+  if (logLevel !== undefined) {
+    setLogLevel(logLevel);
+  }
   // Ensure rootDir is always set and absolute
   const resolvedRootDir = rootDir
     ? require("path").isAbsolute(rootDir)
@@ -419,9 +507,13 @@ export async function createServer({
 
   debug(`Using root directory: ${resolvedRootDir}`);
 
-  // Run database migrations on startup
+  // Run database migrations on startup and clean up any interrupted deployments
   const db = Database.getInstance();
   await db.runMigrations();
+  const staleCount = deploymentModel.markStaleAsFailed("Server restarted during deployment");
+  if (staleCount > 0) {
+    info(`Marked ${staleCount} stale in-progress deployment(s) as failed on startup`);
+  }
 
   const actionContext: import("@keithk/deploy-core").ActionContext = {
     rootDir: resolvedRootDir,
@@ -446,39 +538,6 @@ export async function createServer({
   // Update action context with sites
   actionContext.sites = sites;
 
-  // Restart any containers that should be running
-  const dbSites = siteModel.findAll();
-  for (const site of dbSites) {
-    if (site.status === "running" && site.container_id) {
-      try {
-        // Resolve the actual container name — for Compose sites this is the
-        // primary service container (e.g. deploy-mysite-web-1), not deploy-mysite.
-        const containerName = await getPrimaryContainerName(site);
-
-        // Check if container is actually running
-        const checkProc = spawn(["docker", "inspect", "-f", "{{.State.Running}}", containerName], {
-          stdout: "pipe",
-          stderr: "pipe"
-        });
-        await checkProc.exited;
-        const output = await new Response(checkProc.stdout).text();
-
-        if (output.trim() !== "true") {
-          info(`Restarting container for ${site.name} (${containerName})...`);
-          // Use startSiteContainer so Compose sites are started via
-          // `docker compose start` rather than a bare `docker start`.
-          await startSiteContainer(site);
-          info(`Container ${containerName} restarted successfully`);
-        }
-      } catch (err) {
-        warn(`Error checking/restarting container for ${site.name}: ${err}`);
-      }
-    }
-  }
-
-  // Load domain from database first, then fall back to env var
-  const PROJECT_DOMAIN = settingsModel.get("domain") || process.env.PROJECT_DOMAIN || "dev.flexi";
-
   // Load root configuration
   const rootConfig = await loadRootConfig();
 
@@ -487,7 +546,9 @@ export async function createServer({
 
   // Discover and register site-specific actions
   const actions = await discoverActions(resolvedRootDir, sites);
-  actions.forEach((action) => actionRegistry.register(action));
+  for (const action of actions) {
+    actionRegistry.register(action);
+  }
 
   // Set up action scheduler for scheduled actions
   const scheduledActions = actionRegistry.getByType("scheduled");
@@ -504,17 +565,6 @@ export async function createServer({
   // Get the webhook path from config
   const webhookPath = rootConfig.actions?.webhookPath || "/webhook";
 
-  // Prepare routing configuration
-  const routingConfig = {
-    sites,
-    mode,
-    PROJECT_DOMAIN,
-    webhookPath,
-    rootDir: resolvedRootDir,
-    actionRegistry,
-    rootConfig
-  };
-
   // Start the server with Bun.serve
   const server = Bun.serve({
     port,
@@ -530,59 +580,72 @@ export async function createServer({
       const loggerStart = logger.logRequest(request);
 
       try {
-        // Check if this is an action route
-        const actionResponse = await routeManager.handleRequest(
-          request,
-          actionContext
-        );
-        if (actionResponse) {
-          // Complete logger middleware
-          logger.logResponse(request, actionResponse, loggerStart);
-          return actionResponse;
-        }
-
-        // Check for API endpoints
         const url = new URL(request.url);
-        
-        // Handle domain validation for on-demand TLS
+        const host = request.headers.get("host") || "";
+        const projectDomain = getProjectDomain();
+        const isLoopback = isDirectLoopbackRequest(request, server);
+        const isAdminHost = isAdminSubdomain(host, projectDomain);
+
+        // Handle domain validation for Caddy on-demand TLS (loopback-only so external
+        // callers cannot enumerate private sites/subdomains).
         if (url.pathname === '/api/validate-domain') {
+          if (!isLoopback) {
+            const forbidden = new Response('Forbidden', { status: 403 });
+            logger.logResponse(request, forbidden, loggerStart);
+            return forbidden;
+          }
           const response = await handleDomainValidation(request, sites);
           logger.logResponse(request, response, loggerStart);
           return response;
         }
-        
-        // Handle health check endpoint
-        if (url.pathname === '/health') {
+
+        // Handle health check endpoint on loopback or admin host only so deployed sites
+        // can serve their own /health routes without being shadowed.
+        if (url.pathname === '/health' && (isLoopback || isAdminHost)) {
           const response = new Response('OK', { status: 200 });
           logger.logResponse(request, response, loggerStart);
           return response;
         }
-        
-        const host = request.headers.get("host") || "";
 
         // Handle API requests (only for admin subdomain, not deployed sites)
-        if (isAdminSubdomain(host, PROJECT_DOMAIN) && url.pathname.startsWith('/api/')) {
+        if (isAdminHost && url.pathname.startsWith('/api/')) {
           const apiContext = {
             sites,
             rootDir: resolvedRootDir,
             mode
           };
           const apiResponse = await handleApiRequest(request, apiContext);
-          if (apiResponse) {
-            logger.logResponse(request, apiResponse, loggerStart);
-            return apiResponse;
+          const finalApiResponse =
+            apiResponse ||
+            Response.json({ error: "Not found" }, { status: 404 });
+          logger.logResponse(request, finalApiResponse, loggerStart);
+          return finalApiResponse;
+        }
+
+        // Handle autodeploy webhook on admin host (so site subdomains can use /webhook/github too)
+        if (isAdminHost) {
+          const autodeployResponse = await handleAutodeployWebhook(request);
+          if (autodeployResponse) {
+            logger.logResponse(request, autodeployResponse, loggerStart);
+            return autodeployResponse;
           }
         }
 
-        // Handle autodeploy webhook (per-site GitHub webhooks)
-        const autodeployResponse = await handleAutodeployWebhook(request);
-        if (autodeployResponse) {
-          logger.logResponse(request, autodeployResponse, loggerStart);
-          return autodeployResponse;
+        // Check if this is an action route (on admin host or root host)
+        if (isAdminHost || isRootDomain(host, projectDomain)) {
+          const actionResponse = await routeManager.handleRequest(
+            request,
+            actionContext
+          );
+          if (actionResponse) {
+            logger.logResponse(request, actionResponse, loggerStart);
+            return actionResponse;
+          }
         }
 
-        // Check if this is a webhook request (legacy support)
+        // Check if this is a webhook request (legacy support, admin/root host only)
         if (
+          (isAdminHost || isRootDomain(host, projectDomain)) &&
           url.pathname.startsWith(webhookPath) &&
           rootConfig.actions?.enabled
         ) {
@@ -591,14 +654,12 @@ export async function createServer({
             actionContext
           );
           const response = await errorHandler.wrap(webhookHandler)(request);
-
-          // Complete logger middleware
           logger.logResponse(request, response, loggerStart);
           return response;
         }
 
         // Serve admin dashboard for admin subdomain
-        if (isAdminSubdomain(host, PROJECT_DOMAIN)) {
+        if (isAdminHost) {
           // Check authentication before serving the dashboard
           const sessionToken = getSessionFromRequest(request);
           const isAuthenticated = validateSession(sessionToken);
@@ -643,16 +704,12 @@ export async function createServer({
         }
 
         // For root domain, check for primary site setting
-        if (isRootDomain(host, PROJECT_DOMAIN)) {
+        if (isRootDomain(host, projectDomain)) {
           const primarySiteId = settingsModel.get("primary_site");
           if (primarySiteId) {
             const primarySite = siteModel.findById(primarySiteId);
-            // Proxy to primary site if it has a valid port and is running or building
-            // (during blue-green deployment, old container keeps serving while building)
-            if (primarySite && primarySite.port &&
-                (primarySite.status === "running" || primarySite.status === "building")) {
-              // Proxy to the primary site's container
-              const response = await proxyRequest(request, primarySite.port, server);
+            if (primarySite) {
+              const response = await serveDatabaseSite(server as any, request, primarySite);
               logger.logResponse(request, response, loggerStart);
               return response;
             }
@@ -678,7 +735,7 @@ export async function createServer({
   <div class="container">
     <h1>No Primary Site Set</h1>
     <p>Configure a primary site in the admin panel to serve it here.</p>
-    <a href="https://admin.${PROJECT_DOMAIN}/settings">Go to Admin Settings</a>
+    <a href="https://admin.${projectDomain}/settings">Go to Admin Settings</a>
   </div>
 </body>
 </html>`;
@@ -698,14 +755,14 @@ export async function createServer({
 
         // Try database-backed containerized sites FIRST
         // This gives containerized deployments priority over filesystem sites
-        const dbResponse = await handleSubdomainRequest(server, request, PROJECT_DOMAIN);
+        const dbResponse = await handleSubdomainRequest(server as any, request, projectDomain);
         if (dbResponse) {
           logger.logResponse(request, dbResponse, loggerStart);
           return dbResponse;
         }
 
         // Fall back to filesystem-based sites
-        const siteContextHandler = siteContext(sites, PROJECT_DOMAIN);
+        const siteContextHandler = siteContext(sites, projectDomain);
         const siteOrResponse = await siteContextHandler(request, context);
 
         // If the site context middleware returned a Response (site not found),
@@ -716,6 +773,15 @@ export async function createServer({
         }
 
         // Handle the request using our routing system with error handling
+        const routingConfig = {
+          sites,
+          mode,
+          PROJECT_DOMAIN: projectDomain,
+          webhookPath,
+          rootDir: resolvedRootDir,
+          actionRegistry,
+          rootConfig
+        };
         const routingHandler = async (req: Request) =>
           setupSubdomainRouting(req, context, routingConfig);
 
@@ -754,11 +820,16 @@ export async function createServer({
   });
 
   info(
-    `Server running at http://localhost:${server.port} in ${mode} mode, domain: ${PROJECT_DOMAIN}`
+    `Server running at http://localhost:${server.port} in ${mode} mode, domain: ${getProjectDomain()}`
   );
 
   // Execute server:after-start hook
   await executeHook("server:after-start", actionContext);
+
+  // Recover containers asynchronously so a slow Docker daemon never stalls server startup
+  recoverRunningContainers().catch((err) => {
+    warn(`Background container recovery failed: ${err}`);
+  });
 
   // Start sleep monitor for idle site detection
   startSleepMonitor();
@@ -766,21 +837,49 @@ export async function createServer({
   // Start container metrics poller
   startMetricsPoller();
 
-  // Set up graceful shutdown
+  // Run periodic database maintenance (expired sessions, share links, old logs/deployments)
+  runDatabaseMaintenance();
+  const maintenanceTimer = setInterval(runDatabaseMaintenance, 60 * 60 * 1000);
+
+  // Set up idempotent graceful shutdown
+  let shuttingDown = false;
   const handleShutdown = async () => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
     info("Shutting down server and all managed processes...");
 
-    // Stop the sleep monitor
-    stopSleepMonitor();
+    clearInterval(maintenanceTimer);
 
-    // Stop the metrics poller
+    // Stop background services and scheduled actions
+    stopSleepMonitor();
     stopMetricsPoller();
+    actionScheduler.stopAllScheduledActions();
+
+    // Stop accepting new HTTP connections
+    try {
+      server.stop();
+    } catch (err) {
+      warn(`Error stopping HTTP server: ${err}`);
+    }
 
     // Execute server:before-stop hook
-    await executeHook("server:before-stop", actionContext);
+    try {
+      await executeHook("server:before-stop", actionContext);
+    } catch (err) {
+      warn(`Error in server:before-stop hook: ${err}`);
+    }
 
     // Shutdown all managed processes
     await processManager.shutdownAll();
+
+    // Close SQLite database cleanly (flushes WAL)
+    try {
+      db.close();
+    } catch (err) {
+      warn(`Error closing database: ${err}`);
+    }
 
     // Exit the process
     process.exit(0);

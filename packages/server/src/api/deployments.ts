@@ -103,7 +103,10 @@ async function handleGetDeployments(request: Request): Promise<Response> {
 
   try {
     const url = new URL(request.url);
-    const limit = parseInt(url.searchParams.get("limit") || "50", 10);
+    const parsedLimit = parseInt(url.searchParams.get("limit") || "50", 10);
+    const limit = Number.isFinite(parsedLimit)
+      ? Math.min(Math.max(1, parsedLimit), 500)
+      : 50;
 
     const deployments = deploymentModel.findAll(limit);
 
@@ -201,7 +204,10 @@ async function handleGetSiteDeployments(
 
   try {
     const url = new URL(request.url);
-    const limit = parseInt(url.searchParams.get("limit") || "20", 10);
+    const parsedLimit = parseInt(url.searchParams.get("limit") || "20", 10);
+    const limit = Number.isFinite(parsedLimit)
+      ? Math.min(Math.max(1, parsedLimit), 500)
+      : 20;
 
     const site = siteModel.findById(siteId);
     if (!site) {

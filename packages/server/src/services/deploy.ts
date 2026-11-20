@@ -20,8 +20,9 @@ import {
   completeBlueGreenDeployment,
   rollbackBlueGreenDeployment,
   waitForContainerHealth,
-  getContainerLogs,
+  getContainerLogsByName,
   getNextPort,
+  releaseReservedPort,
 } from "./container";
 import {
   writeComposeProject,
@@ -40,6 +41,25 @@ const deployInProgress = new Set<string>();
 
 /** Live deployment workers keyed by deployment ID so the API can cancel them. */
 const deploymentAbortControllers = new Map<string, AbortController>();
+
+/**
+ * Check whether a deployment is currently active for the given site.
+ * Used by sleep-monitor and wake services to avoid racing with blue-green deploys.
+ */
+export function isDeployInProgress(siteId: string): boolean {
+  return deployInProgress.has(siteId);
+}
+
+/**
+ * Cancel any active deployments for a site (e.g. before deleting the site).
+ */
+export function cancelActiveSiteDeployments(siteId: string): void {
+  for (const active of deploymentModel.findActive()) {
+    if (active.site_id === siteId) {
+      cancelDeployment(active.id);
+    }
+  }
+}
 
 const DEPLOYMENT_CANCELLED_MESSAGE = "Deployment cancelled by user";
 
@@ -231,6 +251,7 @@ async function runDeploy(
   let currentStepId: string | null = null;
   let containerInfo: Awaited<ReturnType<typeof startContainer>> | null = null;
   let blueGreenSwitched = false;
+  let rolledBack = false;
   const { signal } = controller;
 
   try {
@@ -322,6 +343,7 @@ async function runDeploy(
         envVars,
         persistentStorage: site.persistent_storage === 1,
         blueGreen: !!hasExistingContainer,
+        signal,
       }
     );
     throwIfDeploymentCancelled(signal);
@@ -333,9 +355,7 @@ async function runDeploy(
     currentStepId = deploymentStepModel.startStep(deployment.id, "health_check").id;
     deploymentModel.updateStatus(deployment.id, "healthy");
     log(`Waiting for container to be healthy...`);
-    const containerName = containerInfo.isBlueGreen
-      ? `deploy-${site.name}-new`
-      : `deploy-${site.name}`;
+    const containerName = containerInfo.containerName;
     const isHealthy = await waitForContainerHealth(
       containerInfo.port,
       120000,
@@ -351,10 +371,10 @@ async function runDeploy(
       );
       currentStepId = null;
 
-      // Capture container logs to help debug the failure
+      // Capture container logs to help debug the failure (use exact container name, no double prefix)
       log(`Container failed health check. Capturing logs...`);
       try {
-        const containerLogs = await getContainerLogs(containerName, 50);
+        const containerLogs = await getContainerLogsByName(containerName, 50);
         if (containerLogs) {
           log(`--- Container Logs ---`);
           for (const line of containerLogs.split("\n")) {
@@ -368,9 +388,10 @@ async function runDeploy(
         log(`Could not capture container logs: ${logErr}`);
       }
 
-      // Rollback: remove the new container and keep the old one
+      // Rollback: remove the new container and keep the old one (or stop unhealthy fresh container)
       if (containerInfo.isBlueGreen) {
         await rollbackBlueGreenDeployment(site.name);
+        rolledBack = true;
         // Restore status to running since old container is still serving
         siteModel.updateStatus(
           siteId,
@@ -384,6 +405,8 @@ async function runDeploy(
           error_message:
             "Container failed health check - rolled back to previous version",
         });
+      } else {
+        await stopContainer(site.name);
       }
       throw new Error("Container failed health check");
     }
@@ -391,28 +414,36 @@ async function runDeploy(
     deploymentStepModel.completeStep(currentStepId);
     currentStepId = null;
 
-    // Step 6: Complete blue-green deployment (stop old container, rename new)
+    // Step 6: Point routing to the new healthy container BEFORE stopping the old one
+    // so live traffic switches seamlessly with zero 502 cutover window.
     if (containerInfo.isBlueGreen) {
       currentStepId = deploymentStepModel.startStep(deployment.id, "switch").id;
       deploymentModel.updateStatus(deployment.id, "switching");
-      log(`Completing blue-green deployment...`);
-      await completeBlueGreenDeployment(site.name);
+      log(`Switching traffic to new container on port ${containerInfo.port}...`);
+      siteModel.updateStatus(
+        siteId,
+        "running",
+        containerInfo.containerId,
+        containerInfo.port
+      );
       blueGreenSwitched = true;
+      await completeBlueGreenDeployment(site.name);
       throwIfDeploymentCancelled(signal);
       deploymentStepModel.completeStep(currentStepId);
       currentStepId = null;
+    } else {
+      siteModel.updateStatus(
+        siteId,
+        "running",
+        containerInfo.containerId,
+        containerInfo.port
+      );
     }
 
-    // Step 7: Update status to running with new container info
-    siteModel.updateStatus(
-      siteId,
-      "running",
-      containerInfo.containerId,
-      containerInfo.port
-    );
+    // Step 7: Record deployment timestamp
     siteModel.markDeployed(siteId);
 
-    // Step 8: Discover and register actions from the site
+    // Step 8: Discover and register actions from the site (always clear stale actions even if 0 remain)
     currentStepId = deploymentStepModel.startStep(
       deployment.id,
       "register_actions"
@@ -420,21 +451,17 @@ async function runDeploy(
     log(`Discovering actions...`);
     const actions = await discoverSiteActions(sitePath, siteId);
     throwIfDeploymentCancelled(signal);
-    if (actions.length > 0) {
-      // Clear old actions for this site first
-      actionModel.deleteBySiteId(siteId);
-      // Register new actions
-      for (const action of actions) {
-        actionModel.upsert({
-          id: action.id,
-          name: action.name || action.id,
-          type: action.type,
-          site_id: siteId,
-          entry_path: action.entryPath,
-          enabled: true,
-        });
-        log(`Registered action: ${action.id} (${action.type})`);
-      }
+    actionModel.deleteBySiteId(siteId);
+    for (const action of actions) {
+      actionModel.upsert({
+        id: action.id,
+        name: action.name || action.id,
+        type: action.type,
+        site_id: siteId,
+        entry_path: action.entryPath,
+        enabled: true,
+      });
+      log(`Registered action: ${action.id} (${action.type})`);
     }
     deploymentStepModel.completeStep(currentStepId);
     currentStepId = null;
@@ -464,10 +491,12 @@ async function runDeploy(
     error(`Deployment failed for ${site.name}: ${message}`);
     logModel.append(siteId, "build", `ERROR: ${message}`);
 
-    if (cancelled && containerInfo) {
+    if (containerInfo && !rolledBack) {
       if (containerInfo.isBlueGreen) {
         if (blueGreenSwitched) {
-          await stopContainer(site.name);
+          if (cancelled) {
+            await stopContainer(site.name);
+          }
         } else {
           await rollbackBlueGreenDeployment(site.name);
         }
@@ -481,17 +510,28 @@ async function runDeploy(
       deploymentStepModel.completeStep(currentStepId, message);
     }
 
-    // Mark deployment as failed (if we managed to create one)
-    if (deployment) {
+    // Mark deployment as failed unless it was already recorded as rolled_back.
+    if (deployment && !rolledBack) {
       deploymentModel.fail(deployment.id, message);
     }
 
-    // Preserve the old container unless a completed blue-green switch already
-    // replaced it; in that case cancellation leaves the site stopped.
-    if (!hasExistingContainer || (cancelled && blueGreenSwitched)) {
+    // Preserve the old container unless a blue-green switch already replaced it.
+    if (blueGreenSwitched) {
+      if (cancelled) {
+        siteModel.updateStatus(siteId, "stopped");
+      } else if (containerInfo) {
+        // New container is already serving; do not restore the deleted old container metadata.
+        siteModel.updateStatus(
+          siteId,
+          "running",
+          containerInfo.containerId,
+          containerInfo.port
+        );
+      }
+    } else if (!hasExistingContainer) {
       siteModel.updateStatus(siteId, cancelled ? "stopped" : "error");
     } else {
-      // Restore to running if old container is still serving
+      // Restore to running since old container is still serving
       siteModel.updateStatus(
         siteId,
         "running",
@@ -571,6 +611,7 @@ async function deployComposeSite(
   let deployment: ReturnType<typeof deploymentModel.create> | null = null;
   let currentStepId: string | null = null;
   let composeStartAttempted = false;
+  let reservedPort: number | null = null;
   const wasRunning = site.status === "running";
   const { signal } = controller;
 
@@ -587,9 +628,9 @@ async function deployComposeSite(
     // Step 1: prepare — write compose.yml
     currentStepId = deploymentStepModel.startStep(deployment.id, "prepare").id;
     deploymentModel.updateStatus(deployment.id, "starting");
-    // Use the shared port allocator: checks both the DB AND `docker ps` so we don't
-    // collide with running containers from other sites (the deploy-resume site bug).
+    // Use the shared port allocator: checks DB, in-flight reservations, AND `docker ps`
     const allocatedPort = await getNextPort(site.name);
+    reservedPort = allocatedPort;
     throwIfDeploymentCancelled(signal);
     log(`Allocated host port ${allocatedPort} for primary service ${site.primary_service}`);
     log(`Writing compose project files...`);
@@ -620,6 +661,8 @@ async function deployComposeSite(
     log(`Starting compose project...`);
     composeStartAttempted = true;
     await upCompose(site.name);
+    releaseReservedPort(allocatedPort);
+    reservedPort = null;
     throwIfDeploymentCancelled(signal);
     deploymentStepModel.completeStep(currentStepId);
     currentStepId = null;
@@ -684,7 +727,7 @@ async function deployComposeSite(
     error(`Compose deployment failed for ${site.name}: ${message}`);
     logModel.append(site.id, "build", `ERROR: ${message}`);
 
-    if (cancelled && composeStartAttempted) {
+    if (composeStartAttempted && (cancelled || !wasRunning)) {
       await downCompose(site.name, false);
     }
 
@@ -700,6 +743,9 @@ async function deployComposeSite(
     );
     return { success: false, error: message, deploymentId: deployment?.id };
   } finally {
+    if (reservedPort !== null) {
+      releaseReservedPort(reservedPort);
+    }
     if (deployment) {
       deploymentAbortControllers.delete(deployment.id);
     }

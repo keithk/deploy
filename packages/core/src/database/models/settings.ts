@@ -12,10 +12,8 @@ interface Setting {
  * Settings model for managing server configuration
  */
 export class SettingsModel {
-  private db: Database;
-
-  constructor() {
-    this.db = Database.getInstance();
+  private get db(): Database {
+    return Database.getInstance();
   }
 
   /**
@@ -44,13 +42,9 @@ export class SettingsModel {
    * Delete a setting
    */
   public delete(key: string): boolean {
-    const existing = this.get(key);
-    if (!existing) {
-      return false;
-    }
     const stmt = this.db.prepare(`DELETE FROM settings WHERE key = ?`);
-    stmt.run(key);
-    return true;
+    const result = stmt.run(key);
+    return Number(result.changes ?? 0) > 0;
   }
 
   /**

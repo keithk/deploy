@@ -85,13 +85,17 @@ export async function buildWithRailpacks(
       throw opts.signal.reason;
     }
 
-    // Map IO class to ionice class number
-    const ioClassMap = { realtime: 1, "best-effort": 2, idle: 3 };
-    const ioClassNum = ioClassMap[opts.ioClass || "idle"];
+    // Map IO class to ionice class number (default to idle=3 if invalid)
+    const ioClassMap: Record<string, number> = { realtime: 1, "best-effort": 2, idle: 3 };
+    const ioClassNum = ioClassMap[opts.ioClass ?? "idle"] ?? 3;
+    const rawNice = opts.niceLevel ?? 10;
+    const niceLevel = Number.isInteger(rawNice) ? Math.min(19, Math.max(0, rawNice)) : 10;
+    const rawParallelism = opts.maxParallelism ?? 2;
+    const maxParallelism = Number.isInteger(rawParallelism) && rawParallelism > 0 ? rawParallelism : 2;
 
     // Build the command with nice and ionice for resource limiting
     const command = [
-      "nice", "-n", String(opts.niceLevel || 10),
+      "nice", "-n", String(niceLevel),
       "ionice", "-c", String(ioClassNum),
       "railpack", "build", sitePath, "--name", imageName,
       ...buildEnvArgs(opts.buildEnv),
@@ -100,24 +104,28 @@ export async function buildWithRailpacks(
     // Set up environment with BuildKit parallelism limit
     const env = {
       ...process.env,
-      BUILDKIT_MAX_PARALLELISM: String(opts.maxParallelism || 2),
+      BUILDKIT_MAX_PARALLELISM: String(maxParallelism),
     };
 
+    // Discard stdout directly (only stderr is inspected on failure) and drain stderr
+    // concurrently with proc.exited so large build output never deadlocks on the 64KB pipe buffer.
     const proc = spawn(command, {
-      stdout: "pipe",
+      stdout: "ignore",
       stderr: "pipe",
       env,
       signal: opts.signal,
     });
 
-    const exitCode = await proc.exited;
+    const [stderr, exitCode] = await Promise.all([
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
 
     if (opts.signal?.aborted) {
       throw opts.signal.reason;
     }
 
     if (exitCode !== 0) {
-      const stderr = await new Response(proc.stderr).text();
       throw new Error(stderr || `Exit code ${exitCode}`);
     }
 

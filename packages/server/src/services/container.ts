@@ -2,10 +2,9 @@
 // ABOUTME: Handles starting, stopping, and monitoring containers with port allocation.
 
 import { $ } from "bun";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
-import { tmpdir } from "os";
-import { join } from "path";
-import { info, debug, error, siteModel } from "@keithk/deploy-core";
+import { existsSync, mkdirSync, rmSync } from "fs";
+import { resolve, sep } from "path";
+import { info, debug, error, siteModel, isPortInUse } from "@keithk/deploy-core";
 
 // Base path for persistent site data on host
 const DATA_BASE_PATH = process.env.DEPLOY_DATA_PATH || "/var/deploy/data";
@@ -19,10 +18,24 @@ export interface ContainerInfo {
 const BASE_PORT = parseInt(process.env.CONTAINER_BASE_PORT || "8000", 10);
 
 /**
- * Get ports already in use by checking database and running containers
+ * In-flight port reservations prevent concurrent deploys (e.g. deployGroup Promise.all)
+ * from picking the same port before `docker run` binds it.
+ */
+const reservedPorts = new Set<number>();
+let portAllocationQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Release a previously reserved port once the container has bound or failed to start.
+ */
+export function releaseReservedPort(port: number): void {
+  reservedPorts.delete(port);
+}
+
+/**
+ * Get ports already in use by checking database, in-flight reservations, and running containers
  */
 async function getUsedPorts(): Promise<Set<number>> {
-  const usedPorts = new Set<number>();
+  const usedPorts = new Set<number>(reservedPorts);
 
   // Check database for allocated ports
   try {
@@ -51,7 +64,8 @@ async function getUsedPorts(): Promise<Set<number>> {
 }
 
 /**
- * Get the next available port for a container
+ * Get the next available port for a container, serialized across concurrent callers.
+ * Reserves the allocated port in memory until `releaseReservedPort(port)` is called.
  * @param siteName The site name for port lookup
  * @param forceNew If true, always allocate a new port (for blue-green deployments)
  */
@@ -59,26 +73,51 @@ export async function getNextPort(
   siteName: string,
   forceNew: boolean = false
 ): Promise<number> {
-  // Check if this site already has an allocated port in database
-  if (!forceNew) {
-    try {
-      const existingSite = siteModel.findByName(siteName);
-      if (existingSite?.port) {
-        return existingSite.port;
+  const allocate = async (): Promise<number> => {
+    const checkHostPort = async (candidate: number): Promise<boolean> => {
+      if (typeof isPortInUse !== "function") return false;
+      try {
+        return await isPortInUse(candidate);
+      } catch {
+        return false;
       }
-    } catch (err) {
-      debug(`Could not check database for existing port: ${err}`);
+    };
+
+    // Check if this site already has an allocated port in database
+    if (!forceNew) {
+      try {
+        const existingSite = siteModel.findByName(siteName);
+        if (
+          existingSite?.port &&
+          !reservedPorts.has(existingSite.port) &&
+          !(await checkHostPort(existingSite.port))
+        ) {
+          reservedPorts.add(existingSite.port);
+          return existingSite.port;
+        }
+      } catch (err) {
+        debug(`Could not check database for existing port: ${err}`);
+      }
     }
-  }
 
-  // Find the next available port
-  const usedPorts = await getUsedPorts();
-  let port = BASE_PORT;
-  while (usedPorts.has(port)) {
-    port++;
-  }
+    // Find the next available port across DB, Docker, reservations, and host listeners
+    const usedPorts = await getUsedPorts();
+    let port = BASE_PORT;
+    while (port <= 65535 && (usedPorts.has(port) || (await checkHostPort(port)))) {
+      port++;
+    }
 
-  return port;
+    if (port > 65535) {
+      throw new Error("No available host ports remaining for container allocation");
+    }
+
+    reservedPorts.add(port);
+    return port;
+  };
+
+  const resultPromise = portAllocationQueue.then(allocate, allocate);
+  portAllocationQueue = resultPromise.catch(() => {});
+  return resultPromise;
 }
 
 /**
@@ -93,19 +132,26 @@ export interface ContainerOptions {
   persistentStorage?: boolean;
   /** If true, don't stop the old container - caller is responsible for cleanup */
   blueGreen?: boolean;
+  /** Abort signal to terminate docker run if deployment is cancelled */
+  signal?: AbortSignal;
 }
 
 /**
- * Get the data directory path for a site
+ * Get the data directory path for a site, verifying it cannot escape DATA_BASE_PATH.
  */
 export function getSiteDataPath(siteName: string): string {
+  const base = resolve(DATA_BASE_PATH);
+  const target = resolve(base, siteName);
+  if (!siteName || siteName.includes("/") || siteName.includes("\\") || !target.startsWith(base + sep)) {
+    throw new Error(`Invalid site name for data directory: ${siteName}`);
+  }
   return `${DATA_BASE_PATH}/${siteName}`;
 }
 
 /**
  * Ensure the data directory exists for a site
  */
-function ensureDataDirectory(siteName: string): string {
+export function ensureDataDirectory(siteName: string): string {
   const dataPath = getSiteDataPath(siteName);
   if (!existsSync(dataPath)) {
     mkdirSync(dataPath, { recursive: true });
@@ -148,6 +194,7 @@ export async function startContainer(
     envVars = {},
     persistentStorage = false,
     blueGreen = false,
+    signal,
   } = options;
 
   // For blue-green deployment, use a temporary container name and new port
@@ -171,13 +218,23 @@ export async function startContainer(
     info(`Persistent storage enabled: ${dataPath} -> /data`);
   }
 
-  // Write env vars to a temporary file and pass via --env-file so they don't
-  // appear on the `docker run` command line (visible via `docker inspect` / `ps`).
-  const envFile = join(tmpdir(), `deploy-env-${siteName}-${port}.env`);
-  const envFileContent = Object.entries(allEnvVars)
-    .map(([key, value]) => `${key}=${value}`)
-    .join("\n");
-  writeFileSync(envFile, envFileContent, { mode: 0o600 });
+  // Pass `-e KEY` (name only, no `=VALUE` on argv) and supply values via the child's
+  // process environment. This keeps secrets off `ps`, avoids temp files, and preserves
+  // arbitrary multi-line values (PEM keys, certs, JSON) that break `--env-file`.
+  const envFlags: string[] = [];
+  const spawnEnv: Record<string, string> = {
+    PATH: process.env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    HOME: process.env.HOME || "/root",
+  };
+  if (process.env.DOCKER_HOST) {
+    spawnEnv.DOCKER_HOST = process.env.DOCKER_HOST;
+  }
+  for (const [key, value] of Object.entries(allEnvVars)) {
+    const trimmedKey = key.trim();
+    if (!trimmedKey || trimmedKey.includes("=") || trimmedKey.includes("\n")) continue;
+    envFlags.push("-e", trimmedKey);
+    spawnEnv[trimmedKey] = value ?? "";
+  }
 
   try {
     // For non-blue-green deployment, stop any existing container first
@@ -194,18 +251,41 @@ export async function startContainer(
       }
     }
 
-    // Start the container
-    const result = await $`docker run -d \
-      --name ${containerName} \
-      -p 127.0.0.1:${port}:${port} \
-      --memory=512m \
-      --cpus=1 \
-      --restart unless-stopped \
-      --env-file ${envFile} \
-      ${volumeArgs} \
-      ${imageName}`.text();
+    const args = [
+      "docker",
+      "run",
+      "-d",
+      "--name",
+      containerName,
+      "-p",
+      `127.0.0.1:${port}:${port}`,
+      "--memory=512m",
+      "--cpus=1",
+      "--restart",
+      "unless-stopped",
+      ...envFlags,
+      ...volumeArgs,
+      imageName,
+    ];
 
-    const containerId = result.trim();
+    const proc = Bun.spawn(args, {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: spawnEnv,
+      signal,
+    });
+
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+
+    if (exitCode !== 0) {
+      throw new Error(stderr.trim() || `docker run exited with code ${exitCode}`);
+    }
+
+    const containerId = stdout.trim();
     debug(`Started container ${containerId} on port ${port}`);
 
     return { containerId, port, containerName, isBlueGreen: blueGreen };
@@ -214,12 +294,9 @@ export async function startContainer(
     error(`Failed to start container ${containerName}: ${message}`);
     throw new Error(`Container start failed: ${message}`);
   } finally {
-    // Clean up the temp env file regardless of success/failure.
-    try {
-      rmSync(envFile, { force: true });
-    } catch {
-      // Ignore cleanup errors
-    }
+    // Once docker run has bound the port (visible via `docker ps`) or failed,
+    // release the in-memory reservation.
+    releaseReservedPort(port);
   }
 }
 
@@ -242,8 +319,6 @@ export async function completeBlueGreenDeployment(
     });
 
     // Rename the new container to the standard name
-    // Docker doesn't have a rename for running containers that changes the name,
-    // but we can use docker rename
     await $`docker rename ${newContainerName} ${oldContainerName}`.quiet();
     info(`Renamed ${newContainerName} to ${oldContainerName}`);
   } catch (err) {
@@ -304,19 +379,13 @@ export async function stopContainer(siteName: string): Promise<void> {
 }
 
 /**
- * Get logs from a container
- * @param siteName The site name
- * @param lines Number of lines to retrieve (default: 100)
- * @returns Container logs as a string
+ * Get logs from an exact Docker container name (e.g. `deploy-myapp-new`).
  */
-export async function getContainerLogs(
-  siteName: string,
+export async function getContainerLogsByName(
+  containerName: string,
   lines: number = 100
 ): Promise<string> {
-  const containerName = getContainerName(siteName);
-
   try {
-    // Use 2>&1 to capture both stdout and stderr
     const logs =
       await $`docker logs --tail ${lines} ${containerName} 2>&1`.text();
     return logs;
@@ -325,6 +394,19 @@ export async function getContainerLogs(
     error(`Failed to get logs for ${containerName}: ${message}`);
     throw new Error(`Failed to get container logs: ${message}`);
   }
+}
+
+/**
+ * Get logs from a container by site name
+ * @param siteName The site name
+ * @param lines Number of lines to retrieve (default: 100)
+ * @returns Container logs as a string
+ */
+export async function getContainerLogs(
+  siteName: string,
+  lines: number = 100
+): Promise<string> {
+  return getContainerLogsByName(getContainerName(siteName), lines);
 }
 
 /**
@@ -408,16 +490,50 @@ export interface CleanupResult {
 }
 
 /**
- * Remove stopped containers older than 24 hours and dangling images
+ * Remove stopped deploy-* containers older than 24 hours (excluding sleeping
+ * sites, which rely on their stopped container to wake on demand) and dangling images.
  */
 export async function cleanupContainers(): Promise<CleanupResult> {
   let containersRemoved = "";
   let imagesRemoved = "";
 
   try {
+    // Sleeping sites keep stopped containers so `docker start` can wake them quickly.
+    const sleepingContainers = new Set<string>();
+    try {
+      for (const site of siteModel.findAll()) {
+        if (site.status === "sleeping") {
+          sleepingContainers.add(getContainerName(site.name));
+        }
+      }
+    } catch (err) {
+      debug(`Could not read sleeping sites during cleanup: ${err}`);
+    }
+
+    const raw =
+      await $`docker ps -a --filter "status=exited" --filter "name=^/deploy-" --format '{{.Names}}\t{{.CreatedAt}}'`.text();
+    const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+    const removed: string[] = [];
+
+    for (const line of raw.trim().split("\n")) {
+      if (!line.trim()) continue;
+      const [name, createdRaw] = line.split("\t");
+      if (!name || sleepingContainers.has(name)) continue;
+
+      const createdMs = Date.parse(createdRaw?.replace(/\s+[A-Z]{2,4}$/, "") ?? "");
+      if (Number.isFinite(createdMs) && createdMs > cutoffMs) continue;
+
+      try {
+        await $`docker rm ${name}`.quiet();
+        removed.push(name);
+      } catch (rmErr) {
+        debug(`Could not remove stopped container ${name}: ${rmErr}`);
+      }
+    }
+
     containersRemoved =
-      await $`docker container prune -f --filter "until=24h" --filter "name=deploy-*"`.text();
-    info(`Container cleanup: ${containersRemoved.trim()}`);
+      removed.length > 0 ? `Removed ${removed.length} container(s): ${removed.join(", ")}` : "No stale containers to remove";
+    info(`Container cleanup: ${containersRemoved}`);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     error(`Failed to prune containers: ${message}`);

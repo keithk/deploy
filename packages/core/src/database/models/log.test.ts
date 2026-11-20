@@ -4,6 +4,7 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { Database } from "../database";
 import { LogModel } from "./log";
+import { SiteModel } from "./site";
 import { rmSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
 
@@ -12,6 +13,11 @@ const TEST_DATA_DIR = join(import.meta.dir, "..", "..", "..", "test-data-log");
 describe("LogModel", () => {
   let db: Database;
   let logModel: LogModel;
+  let siteModel: SiteModel;
+
+  function makeSite(name: string): string {
+    return siteModel.create({ name, git_url: `https://example.com/${name}`, type: "auto" }).id;
+  }
 
   beforeEach(async () => {
     if (existsSync(TEST_DATA_DIR)) {
@@ -24,6 +30,7 @@ describe("LogModel", () => {
     await db.runMigrations();
 
     logModel = new LogModel();
+    siteModel = new SiteModel();
   });
 
   afterEach(() => {
@@ -41,7 +48,7 @@ describe("LogModel", () => {
     });
 
     test("keeps the most recent logs and deletes older ones", () => {
-      const siteId = "test-site-id";
+      const siteId = makeSite("test-site-1");
 
       for (let i = 0; i < 5; i++) {
         logModel.append(siteId, "build", `Log entry ${i}`);
@@ -57,8 +64,19 @@ describe("LogModel", () => {
       expect(after.length).toBe(2);
     });
 
+    test("deletes all logs when keepCount is 0", () => {
+      const siteId = makeSite("test-site-zero");
+
+      for (let i = 0; i < 3; i++) {
+        logModel.append(siteId, "build", `Log entry ${i}`);
+      }
+
+      expect(logModel.pruneOldLogs(siteId, 0)).toBe(3);
+      expect(logModel.findBySiteId(siteId, 100).length).toBe(0);
+    });
+
     test("does not delete when count is within keepCount", () => {
-      const siteId = "test-site-id";
+      const siteId = makeSite("test-site-2");
 
       for (let i = 0; i < 3; i++) {
         logModel.append(siteId, "build", `Log entry ${i}`);
@@ -72,8 +90,8 @@ describe("LogModel", () => {
     });
 
     test("does not affect other sites' logs", () => {
-      const siteA = "site-a";
-      const siteB = "site-b";
+      const siteA = makeSite("site-a");
+      const siteB = makeSite("site-b");
 
       for (let i = 0; i < 4; i++) {
         logModel.append(siteA, "build", `Log A ${i}`);
@@ -89,7 +107,7 @@ describe("LogModel", () => {
     });
 
     test("uses parameterized queries (no SQL injection via IDs)", () => {
-      const siteId = "test-site-id";
+      const siteId = makeSite("test-site-3");
 
       for (let i = 0; i < 3; i++) {
         logModel.append(siteId, "build", `Log entry ${i}`);

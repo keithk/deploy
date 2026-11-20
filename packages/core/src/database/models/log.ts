@@ -19,10 +19,8 @@ export interface CreateLogData {
  * Log model for managing log records in the database
  */
 export class LogModel {
-  private db: Database;
-
-  constructor() {
-    this.db = Database.getInstance();
+  private get db(): Database {
+    return Database.getInstance();
   }
 
   /**
@@ -97,32 +95,42 @@ export class LogModel {
   }
 
   /**
-   * Delete old logs for a site (keep last N entries)
+   * Delete old logs for a site (keep last N entries).
+   * Single atomic DELETE avoids deleting brand-new rows written concurrently.
    */
   public pruneOldLogs(siteId: string, keepCount: number = 1000): number {
-    // Get IDs of logs to keep
-    const keepIds = this.db.query<{ id: string }>(
-      `SELECT id FROM logs WHERE site_id = ? ORDER BY timestamp DESC LIMIT ?`,
-      [siteId, keepCount]
-    );
+    const keep = Math.max(0, Math.floor(keepCount));
+    const stmt = this.db.prepare(`
+      DELETE FROM logs
+      WHERE site_id = ?
+        AND id NOT IN (
+          SELECT id FROM logs
+          WHERE site_id = ?
+          ORDER BY timestamp DESC, rowid DESC
+          LIMIT ?
+        )
+    `);
+    const result = stmt.run(siteId, siteId, keep);
+    return Number(result.changes ?? 0);
+  }
 
-    if (keepIds.length === 0) {
-      return 0;
-    }
-
-    const ids = keepIds.map((l) => l.id);
-    const placeholders = ids.map(() => "?").join(",");
-    const result = this.db.query<{ count: number }>(
-      `SELECT COUNT(*) as count FROM logs WHERE site_id = ? AND id NOT IN (${placeholders})`,
-      [siteId, ...ids]
-    );
-
-    const stmt = this.db.prepare(
-      `DELETE FROM logs WHERE site_id = ? AND id NOT IN (${placeholders})`
-    );
-    stmt.run(siteId, ...ids);
-
-    return result[0]?.count ?? 0;
+  /**
+   * Delete old action logs (keep last N entries per action).
+   */
+  public pruneOldActionLogs(actionId: string, keepCount: number = 500): number {
+    const keep = Math.max(0, Math.floor(keepCount));
+    const stmt = this.db.prepare(`
+      DELETE FROM logs
+      WHERE action_id = ?
+        AND id NOT IN (
+          SELECT id FROM logs
+          WHERE action_id = ?
+          ORDER BY timestamp DESC, rowid DESC
+          LIMIT ?
+        )
+    `);
+    const result = stmt.run(actionId, actionId, keep);
+    return Number(result.changes ?? 0);
   }
 
   /**

@@ -4,22 +4,23 @@
 import { randomUUID } from "node:crypto";
 import { Database } from "../database";
 import type { BuildSource, Site } from "../schema";
-import { encrypt, decrypt } from "../../utils/crypto";
+import { encrypt, decrypt, isEncryptedValue } from "../../utils/crypto";
+import { error as logError } from "../../utils/logging";
 
 /** Decrypt a site's secrets (env JSON, database URL) after a query that bypasses SiteModel. */
 export function decryptSiteEnvVars(site: Site): Site {
   if (site.env_vars) {
     try {
       site.env_vars = decrypt(site.env_vars);
-    } catch {
-      // Leave the value as-is so callers can handle malformed or unavailable data.
+    } catch (err) {
+      logError(`Failed to decrypt env_vars for site ${site.name} (${site.id}): ${err}`);
     }
   }
   if (site.database_url) {
     try {
       site.database_url = decrypt(site.database_url);
-    } catch {
-      // Same policy as env_vars: surface the stored value rather than fail the read.
+    } catch (err) {
+      logError(`Failed to decrypt database_url for site ${site.name} (${site.id}): ${err}`);
     }
   }
   return site;
@@ -75,18 +76,16 @@ export interface UpdateSiteData {
  * Site model for managing site records in the database
  */
 export class SiteModel {
-  private db: Database;
-
-  constructor() {
-    this.db = Database.getInstance();
+  private get db(): Database {
+    return Database.getInstance();
   }
 
   /**
    * Encrypt the env_vars JSON string for storage at rest.
-   * If no encryption key is configured, stores as plaintext (no-op).
+   * Refuses to double-encrypt an already-encrypted blob (e.g. if read failed to decrypt).
    */
   private encryptEnvVars(envVars: string): string {
-    if (!envVars) return envVars;
+    if (!envVars || isEncryptedValue(envVars)) return envVars;
     return encrypt(envVars);
   }
 
@@ -160,7 +159,7 @@ export class SiteModel {
       site.custom_domains,
       site.build_sources,
       site.database_name,
-      site.database_url ? encrypt(site.database_url) : null
+      site.database_url ? this.encryptEnvVars(site.database_url) : null
     );
 
     return site;
@@ -197,42 +196,53 @@ export class SiteModel {
   }
 
   /**
-   * Normalize a git URL to canonical form for comparison
-   * Converts various formats to: github.com/owner/repo
+   * Normalize a git URL to canonical form for comparison.
+   * Converts HTTPS, HTTP, ssh://, git://, and SCP-style git@host:owner/repo URLs
+   * into `host/owner/repo`.
    */
   private normalizeGitUrl(url: string): string {
-    let normalized = url.toLowerCase().trim();
+    const trimmed = url.trim().replace(/\/+$/, "");
 
-    // Remove protocol
-    normalized = normalized.replace(/^https?:\/\//, "");
-    normalized = normalized.replace(/^git@/, "");
+    // Standard URL schemes (https://, http://, ssh://, git://)
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+      try {
+        const parsed = new URL(trimmed);
+        const path = parsed.pathname.replace(/^\/+/, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+        return `${parsed.hostname.toLowerCase()}/${path.toLowerCase()}`;
+      } catch {
+        // Fall through to legacy string normalization
+      }
+    }
 
-    // Convert SSH format (git@github.com:owner/repo) to path format
-    normalized = normalized.replace(":", "/");
+    // SCP-style git@github.com:owner/repo.git
+    const scpMatch = trimmed.match(/^(?:[^@]+@)?([^:]+):(.+)$/);
+    if (scpMatch) {
+      const host = scpMatch[1].toLowerCase();
+      const path = scpMatch[2].replace(/^\/+/, "").replace(/\.git$/i, "").replace(/\/+$/, "").toLowerCase();
+      return `${host}/${path}`;
+    }
 
-    // Remove .git suffix
-    normalized = normalized.replace(/\.git$/, "");
-
-    // Remove trailing slash
-    normalized = normalized.replace(/\/$/, "");
-
-    return normalized;
+    return trimmed
+      .toLowerCase()
+      .replace(/\.git$/, "")
+      .replace(/\/+$/, "");
   }
 
   /**
    * Find a site by git URL (with normalization for matching)
    */
   public findByGitUrl(gitUrl: string): Site | null {
+    return this.findAllByGitUrl(gitUrl)[0] ?? null;
+  }
+
+  /**
+   * Find all sites sharing a git URL (supports monorepos & multi-branch sites).
+   */
+  public findAllByGitUrl(gitUrl: string): Site[] {
     const normalizedSearch = this.normalizeGitUrl(gitUrl);
-    const allSites = this.findAll();
-
-    for (const site of allSites) {
-      if (site.git_url && this.normalizeGitUrl(site.git_url) === normalizedSearch) {
-        return site;
-      }
-    }
-
-    return null;
+    return this.findAll().filter(
+      (site) => site.git_url && this.normalizeGitUrl(site.git_url) === normalizedSearch
+    );
   }
 
   /**
@@ -313,7 +323,7 @@ export class SiteModel {
     }
     if (data.database_url !== undefined) {
       updates.push("database_url = ?");
-      values.push(data.database_url ? encrypt(data.database_url) : null);
+      values.push(data.database_url ? this.encryptEnvVars(data.database_url) : null);
     }
 
     if (updates.length === 0) {
@@ -344,48 +354,50 @@ export class SiteModel {
   }
 
   /**
-   * Update site status and optionally container_id and port.
-   * If containerId and port are not provided, they are preserved (not cleared).
+   * Update site status and optionally container_id and/or port.
+   * Only fields explicitly passed (not undefined) are modified; pass null to clear.
    */
   public updateStatus(
     id: string,
     status: Site["status"],
-    containerId?: string,
-    port?: number
+    containerId?: string | null,
+    port?: number | null
   ): void {
-    // If container info is provided, update everything
-    if (containerId !== undefined || port !== undefined) {
-      const stmt = this.db.prepare(`
-        UPDATE sites SET status = ?, container_id = ?, port = ? WHERE id = ?
-      `);
-      stmt.run(status, containerId ?? null, port ?? null, id);
-    } else {
-      // Only update status, preserve existing container_id and port
-      const stmt = this.db.prepare(`
-        UPDATE sites SET status = ? WHERE id = ?
-      `);
-      stmt.run(status, id);
+    const sets = ["status = ?"];
+    const values: (string | number | null)[] = [status];
+
+    if (containerId !== undefined) {
+      sets.push("container_id = ?");
+      values.push(containerId);
     }
+    if (port !== undefined) {
+      sets.push("port = ?");
+      values.push(port);
+    }
+
+    values.push(id);
+    const stmt = this.db.prepare(`UPDATE sites SET ${sets.join(", ")} WHERE id = ?`);
+    stmt.run(...values);
   }
 
   /**
-   * Mark a site as deployed with current timestamp
+   * Mark a site as deployed with current UTC ISO-8601 timestamp
    */
   public markDeployed(id: string): void {
     const stmt = this.db.prepare(`
-      UPDATE sites SET last_deployed_at = datetime('now') WHERE id = ?
+      UPDATE sites SET last_deployed_at = ? WHERE id = ?
     `);
-    stmt.run(id);
+    stmt.run(new Date().toISOString(), id);
   }
 
   /**
-   * Update the last_request_at timestamp for a site
+   * Update the last_request_at timestamp for a site (UTC ISO-8601)
    */
   public updateLastRequest(siteId: string): void {
     const stmt = this.db.prepare(`
-      UPDATE sites SET last_request_at = datetime('now') WHERE id = ?
+      UPDATE sites SET last_request_at = ? WHERE id = ?
     `);
-    stmt.run(siteId);
+    stmt.run(new Date().toISOString(), siteId);
   }
 
   /**

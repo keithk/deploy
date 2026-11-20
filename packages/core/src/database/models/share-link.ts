@@ -9,10 +9,8 @@ import type { ShareLink } from "../schema";
  * ShareLink model for managing temporary site access tokens
  */
 export class ShareLinkModel {
-  private db: Database;
-
-  constructor() {
-    this.db = Database.getInstance();
+  private get db(): Database {
+    return Database.getInstance();
   }
 
   /**

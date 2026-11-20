@@ -2,6 +2,7 @@
 // ABOUTME: rows in the right order, with the right statuses, on success and failure paths.
 
 import { describe, test, expect, beforeEach, mock } from "bun:test";
+import { mockModuleScoped } from "./helpers/mock-module";
 
 // In-memory step recording; the test inspects this directly so we don't
 // have to spin up a real database.
@@ -84,7 +85,7 @@ const siteModelMock = {
   markDeployed: mock(() => {}),
 };
 
-mock.module("@keithk/deploy-core", () => ({
+await mockModuleScoped("@keithk/deploy-core", () => ({
   info: mock(() => {}),
   debug: mock(() => {}),
   error: mock(() => {}),
@@ -101,13 +102,17 @@ let buildSucceeds = true;
 let healthSucceeds = true;
 let blueGreen = false;
 
-mock.module("../src/services/git", () => ({
-  cloneSite: mock(async () => "/tmp/fake-site-path"),
-  pullSite: mock(async () => "/tmp/fake-site-path"),
-  getSitePath: mock(() => "/tmp/fake-site-path"),
-  getGitAuth: mock((url: string) => ({ url, env: process.env })),
-  gitErrorMessage: mock((err: unknown) => String(err)),
-}));
+await mockModuleScoped(
+  "../src/services/git",
+  () => ({
+    cloneSite: mock(async () => "/tmp/fake-site-path"),
+    pullSite: mock(async () => "/tmp/fake-site-path"),
+    getSitePath: mock(() => "/tmp/fake-site-path"),
+    getGitAuth: mock((url: string) => ({ url, env: process.env })),
+    gitErrorMessage: mock((err: unknown) => String(err)),
+  }),
+  import.meta.dir
+);
 
 const buildWithRailpacksMock = mock(async () =>
   buildSucceeds
@@ -115,9 +120,13 @@ const buildWithRailpacksMock = mock(async () =>
     : { success: false, error: "boom" }
 );
 
-mock.module("../src/services/railpacks", () => ({
-  buildWithRailpacks: buildWithRailpacksMock,
-}));
+await mockModuleScoped(
+  "../src/services/railpacks",
+  () => ({
+    buildWithRailpacks: buildWithRailpacksMock,
+  }),
+  import.meta.dir
+);
 
 const startContainerMock = mock(async () => ({
   containerId: "container-id",
@@ -125,20 +134,28 @@ const startContainerMock = mock(async () => ({
   isBlueGreen: blueGreen,
 }));
 
-mock.module("../src/services/container", () => ({
-  startContainer: startContainerMock,
-  stopContainer: mock(async () => {}),
-  completeBlueGreenDeployment: mock(async () => {}),
-  rollbackBlueGreenDeployment: mock(async () => {}),
-  waitForContainerHealth: mock(async () => healthSucceeds),
-  getContainerLogs: mock(async () => ""),
-  getNextPort: mock(async () => 8080),
-  getSiteDataPath: mock(() => "/tmp/fake-site-data"),
-}));
+await mockModuleScoped(
+  "../src/services/container",
+  () => ({
+    startContainer: startContainerMock,
+    stopContainer: mock(async () => {}),
+    completeBlueGreenDeployment: mock(async () => {}),
+    rollbackBlueGreenDeployment: mock(async () => {}),
+    waitForContainerHealth: mock(async () => healthSucceeds),
+    getContainerLogs: mock(async () => ""),
+    getNextPort: mock(async () => 8080),
+    getSiteDataPath: mock(() => "/tmp/fake-site-data"),
+  }),
+  import.meta.dir
+);
 
-mock.module("../src/services/actions", () => ({
-  discoverSiteActions: mock(async () => []),
-}));
+await mockModuleScoped(
+  "../src/services/actions",
+  () => ({
+    discoverSiteActions: mock(async () => []),
+  }),
+  import.meta.dir
+);
 
 const { deploySite, deploySiteFromImage } = await import("../src/services/deploy");
 
@@ -204,11 +221,11 @@ describe("deploy step instrumentation", () => {
     expect(startContainerMock).toHaveBeenCalledWith(
       "deploy-group-group-1:latest",
       "test-site",
-      {
+      expect.objectContaining({
         envVars: { FORUM: "at-one", SECRET: "runtime-only" },
         persistentStorage: false,
         blueGreen: false,
-      }
+      })
     );
     expect(stepRows.map((s) => s.name)).toEqual([
       "build",

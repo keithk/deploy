@@ -3,6 +3,7 @@
 
 import { describe, test, expect, mock, beforeEach } from "bun:test";
 import type { Site } from "@keithk/deploy-core";
+import { mockModuleScoped } from "./helpers/mock-module";
 
 const mockRunningSite: Site = {
   id: "site-running-id",
@@ -105,7 +106,7 @@ const mockProxyRequest = mock(() => {
 
 const mockWakeSite = mock(() => Promise.resolve());
 
-mock.module("@keithk/deploy-core", () => ({
+await mockModuleScoped("@keithk/deploy-core", () => ({
   siteModel: {
     findByName: mockSiteFindByName,
     findAll: () => [],
@@ -118,17 +119,29 @@ mock.module("@keithk/deploy-core", () => ({
   warn: () => {},
 }));
 
-mock.module("../src/middleware/auth", () => ({
-  checkSiteAccess: mockCheckSiteAccess,
-}));
+await mockModuleScoped(
+  "../src/middleware/auth",
+  () => ({
+    checkSiteAccess: mockCheckSiteAccess,
+  }),
+  import.meta.dir
+);
 
-mock.module("../src/utils/proxy", () => ({
-  proxyRequest: mockProxyRequest,
-}));
+await mockModuleScoped(
+  "../src/utils/proxy",
+  () => ({
+    proxyRequest: mockProxyRequest,
+  }),
+  import.meta.dir
+);
 
-mock.module("../src/services/wake", () => ({
-  wakeSite: mockWakeSite,
-}));
+await mockModuleScoped(
+  "../src/services/wake",
+  () => ({
+    wakeSite: mockWakeSite,
+  }),
+  import.meta.dir
+);
 
 const { handleSubdomainRequest } = await import(
   "../src/routing/subdomainRouter"

@@ -3,8 +3,9 @@
 
 import { describe, test, expect, mock } from "bun:test";
 import { $ } from "bun";
+import { mockModuleScoped } from "./helpers/mock-module";
 
-mock.module("@keithk/deploy-core", () => ({
+await mockModuleScoped("@keithk/deploy-core", () => ({
   info: mock(() => {}),
   debug: mock(() => {}),
   error: mock(() => {}),
@@ -55,7 +56,7 @@ describe("startContainer hardening", () => {
     // Pull alpine for the test
     await $`docker pull alpine:latest`.quiet();
 
-    let containerResult;
+    let containerResult: Awaited<ReturnType<typeof startContainer>> | undefined;
     try {
       containerResult = await startContainer(testImageName, testSiteName, {
         envVars: {},

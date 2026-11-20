@@ -16,10 +16,8 @@ export interface InsertContainerMetricData {
 }
 
 export class ContainerMetricModel {
-  private db: Database;
-
-  constructor() {
-    this.db = Database.getInstance();
+  private get db(): Database {
+    return Database.getInstance();
   }
 
   /**
@@ -46,19 +44,56 @@ export class ContainerMetricModel {
 
   /**
    * Return samples for a site recorded on or after `since` (ISO-8601), oldest first.
-   * Hard-capped at `limit` rows to keep response sizes sane.
+   * When there are more rows than `limit` (e.g. 24h/7d at 5s polling), downsample
+   * into evenly spaced buckets spanning the full [since, now] range rather than
+   * truncating to only the oldest `limit` samples.
    */
   public findBySite(
     siteId: string,
     since: string,
     limit: number = 4032
   ): ContainerMetric[] {
+    const safeLimit = Math.max(1, Math.floor(limit));
+    const countRow = this.db.query<{ total: number }>(
+      `SELECT COUNT(*) as total FROM container_metrics
+       WHERE site_id = ? AND recorded_at >= ?`,
+      [siteId, since]
+    );
+    const total = countRow[0]?.total ?? 0;
+
+    if (total <= safeLimit) {
+      return this.db.query<ContainerMetric>(
+        `SELECT * FROM container_metrics
+         WHERE site_id = ? AND recorded_at >= ?
+         ORDER BY recorded_at ASC
+         LIMIT ?`,
+        [siteId, since, safeLimit]
+      );
+    }
+
+    // Group ordered samples into `safeLimit` evenly sized buckets covering the full range.
+    const bucketSize = Math.ceil(total / safeLimit);
     return this.db.query<ContainerMetric>(
-      `SELECT * FROM container_metrics
-       WHERE site_id = ? AND recorded_at >= ?
+      `WITH ordered AS (
+         SELECT *,
+           CAST((ROW_NUMBER() OVER (ORDER BY recorded_at ASC) - 1) / ? AS INTEGER) AS bucket
+         FROM container_metrics
+         WHERE site_id = ? AND recorded_at >= ?
+       )
+       SELECT
+         MIN(id) AS id,
+         site_id,
+         MAX(recorded_at) AS recorded_at,
+         AVG(cpu_pct) AS cpu_pct,
+         CAST(ROUND(AVG(mem_bytes)) AS INTEGER) AS mem_bytes,
+         MAX(mem_limit_bytes) AS mem_limit_bytes,
+         MAX(net_rx_bytes) AS net_rx_bytes,
+         MAX(net_tx_bytes) AS net_tx_bytes
+       FROM ordered
+       GROUP BY bucket
        ORDER BY recorded_at ASC
        LIMIT ?`,
-      [siteId, since, limit]
+      [bucketSize, siteId, since, safeLimit]
     );
   }
 

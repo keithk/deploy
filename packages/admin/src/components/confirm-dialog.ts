@@ -8,7 +8,7 @@ interface ConfirmOptions {
 }
 
 class DeployConfirmDialog extends HTMLElement {
-  private title: string = '';
+  private dialogTitle: string = '';
   private message: string = '';
   private confirmText: string = 'Confirm';
   private cancelText: string = 'Cancel';
@@ -16,7 +16,7 @@ class DeployConfirmDialog extends HTMLElement {
   private resolve: ((value: boolean) => void) | null = null;
 
   connectedCallback() {
-    this.title = this.getAttribute('dialog-title') || 'Confirm';
+    this.dialogTitle = this.getAttribute('dialog-title') || 'Confirm';
     this.message = this.getAttribute('message') || '';
     this.confirmText = this.getAttribute('confirm-text') || 'Confirm';
     this.cancelText = this.getAttribute('cancel-text') || 'Cancel';
@@ -59,7 +59,7 @@ class DeployConfirmDialog extends HTMLElement {
       <div class="modal-backdrop" id="confirm-overlay" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
         <div class="modal" style="max-width: 400px;">
           <div class="modal-header">
-            <h2 class="modal-title" id="confirm-title">${this.escapeHtml(this.title)}</h2>
+            <h2 class="modal-title" id="confirm-title">${this.escapeHtml(this.dialogTitle)}</h2>
           </div>
           <div class="modal-body">
             <p>${this.escapeHtml(this.message)}</p>

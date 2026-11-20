@@ -10,6 +10,128 @@ interface WsProxyData {
   targetWs: WebSocket;
   targetPort: number;
   clientWs?: ServerWebSocket<WsProxyData>;
+  pendingMessages: Array<string | ArrayBuffer | Blob>;
+  targetClosed?: { code?: number; reason?: string } | null;
+}
+
+const MAX_PROXY_BODY_BYTES = 50 * 1024 * 1024; // 50 MB safety cap for buffered bodies
+
+const HOP_BY_HOP_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
+
+function stripHopByHopHeaders(headers: Headers): void {
+  const connection = headers.get("connection");
+  if (connection) {
+    for (const token of connection.split(",")) {
+      const name = token.trim().toLowerCase();
+      if (name) {
+        headers.delete(name);
+      }
+    }
+  }
+  for (const name of HOP_BY_HOP_HEADERS) {
+    headers.delete(name);
+  }
+}
+
+function stripDeployShareCookie(cookieHeader: string): string {
+  return cookieHeader
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => {
+      const eq = part.indexOf("=");
+      const name = eq > 0 ? part.slice(0, eq).trim() : part;
+      return name !== "deploy_share" && name.length > 0;
+    })
+    .join("; ");
+}
+
+function buildUpstreamSearch(url: URL): string {
+  if (!url.search) return "";
+  const params = new URLSearchParams(url.searchParams);
+  params.delete("share_token");
+  const serialized = params.toString();
+  return serialized ? `?${serialized}` : "";
+}
+
+function safeCloseCode(code?: number): number | undefined {
+  if (code === undefined) return undefined;
+  // RFC 6455: 1004, 1005, 1006, 1015 are reserved and cannot be sent in close()
+  if (code < 1000 || code >= 5000 || code === 1004 || code === 1005 || code === 1006 || code === 1015) {
+    return undefined;
+  }
+  return code;
+}
+
+function safeCloseWs(
+  ws: { close: (code?: number, reason?: string) => void },
+  code?: number,
+  reason?: string
+): void {
+  const validCode = safeCloseCode(code);
+  try {
+    if (validCode !== undefined) {
+      ws.close(validCode, reason);
+    } else {
+      ws.close();
+    }
+  } catch {
+    try {
+      ws.close();
+    } catch {
+      // Already closed
+    }
+  }
+}
+
+async function readBodyWithLimit(
+  request: Request,
+  maxBytes: number
+): Promise<{ body: Uint8Array; tooLarge: false } | { tooLarge: true }> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { tooLarge: true };
+    }
+  }
+
+  if (!request.body) {
+    return { body: new Uint8Array(0), tooLarge: false };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  }
+
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { body: combined, tooLarge: false };
 }
 
 /**
@@ -44,26 +166,46 @@ export function createWebSocketHandlers() {
   return {
     open(ws: ServerWebSocket<WsProxyData>) {
       debug("WebSocket proxy: client connected");
-      const targetWs = ws.data?.targetWs;
+      const data = ws.data;
+      const targetWs = data?.targetWs;
       if (targetWs) {
-        // Store reference to client ws for message relay
-        ws.data.clientWs = ws;
-        
-        // Set up message relay from target to client
+        data.clientWs = ws;
+
+        // Flush any frames that arrived from upstream before open() fired
+        while (data.pendingMessages.length > 0) {
+          const queued = data.pendingMessages.shift()!;
+          if (ws.readyState === 1) {
+            if (queued instanceof Blob) {
+              queued.arrayBuffer().then((buf) => {
+                if (ws.readyState === 1) ws.send(buf);
+              }).catch(() => {});
+            } else {
+              ws.send(queued);
+            }
+          }
+        }
+
+        // If upstream closed before open() fired, close the client immediately
+        if (data.targetClosed) {
+          safeCloseWs(ws, data.targetClosed.code, data.targetClosed.reason);
+          return;
+        }
+
+        // Set up live message relay from target to client
         targetWs.onmessage = (event) => {
-          if (ws.readyState === 1) { // WebSocket.OPEN
+          if (ws.readyState === 1) {
             ws.send(event.data);
           }
         };
-        
-        targetWs.onclose = () => {
+
+        targetWs.onclose = (event) => {
           debug("WebSocket proxy: target closed, closing client");
-          ws.close();
+          safeCloseWs(ws, event.code, event.reason);
         };
-        
-        targetWs.onerror = (error) => {
+
+        targetWs.onerror = () => {
           debug("WebSocket proxy: target error");
-          ws.close();
+          safeCloseWs(ws);
         };
       }
     },
@@ -76,8 +218,8 @@ export function createWebSocketHandlers() {
     close(ws: ServerWebSocket<WsProxyData>, code: number, reason: string) {
       debug("WebSocket proxy: client disconnected (" + code + ")");
       const targetWs = ws.data?.targetWs;
-      if (targetWs && targetWs.readyState !== WebSocket.CLOSED) {
-        targetWs.close(code, reason);
+      if (targetWs && targetWs.readyState !== WebSocket.CLOSED && targetWs.readyState !== WebSocket.CLOSING) {
+        safeCloseWs(targetWs, code, reason);
       }
     },
   };
@@ -93,17 +235,47 @@ export async function upgradeWebSocket(
   targetPort: number
 ): Promise<Response | undefined> {
   const url = new URL(request.url);
-  const targetUrl = "ws://localhost:" + targetPort + url.pathname + url.search;
+  const targetUrl =
+    "ws://localhost:" + targetPort + url.pathname + buildUpstreamSearch(url);
 
   debug("WebSocket proxy: upgrading connection to " + targetUrl);
 
+  const pendingMessages: Array<string | ArrayBuffer | Blob> = [];
+  const data: WsProxyData = {
+    targetWs: null as unknown as WebSocket,
+    targetPort,
+    pendingMessages,
+    targetClosed: null,
+  };
+
+  // Forward subprotocols if requested
+  const protocolsHeader = request.headers.get("sec-websocket-protocol");
+  const protocols = protocolsHeader
+    ? protocolsHeader.split(",").map((p) => p.trim()).filter(Boolean)
+    : undefined;
+
   // Create connection to target server first
-  const targetWs = new WebSocket(targetUrl);
+  const targetWs = protocols?.length
+    ? new WebSocket(targetUrl, protocols)
+    : new WebSocket(targetUrl);
+  data.targetWs = targetWs;
+
+  // Buffer any messages/close events that arrive between onopen and client open()
+  targetWs.onmessage = (event) => {
+    if (data.clientWs && data.clientWs.readyState === 1) {
+      data.clientWs.send(event.data);
+    } else if (pendingMessages.length < 1000) {
+      pendingMessages.push(event.data);
+    }
+  };
 
   // Wait for connection to be established
   try {
     await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("WebSocket connection timeout")), 5000);
+      const timeout = setTimeout(
+        () => reject(new Error("WebSocket connection timeout")),
+        5000
+      );
       targetWs.onopen = () => {
         clearTimeout(timeout);
         resolve();
@@ -112,20 +284,44 @@ export async function upgradeWebSocket(
         clearTimeout(timeout);
         reject(new Error("WebSocket connection failed"));
       };
+      targetWs.onclose = (event) => {
+        clearTimeout(timeout);
+        data.targetClosed = { code: event.code, reason: event.reason };
+        reject(new Error("WebSocket closed before opening"));
+      };
     });
   } catch (err) {
-    debug("WebSocket proxy: failed to connect to target: " + (err instanceof Error ? err.message : String(err)));
-    targetWs.close();
-    return new Response("WebSocket proxy error: " + (err instanceof Error ? err.message : String(err)), { status: 502 });
+    debug(
+      "WebSocket proxy: failed to connect to target: " +
+        (err instanceof Error ? err.message : String(err))
+    );
+    safeCloseWs(targetWs);
+    return new Response(
+      "WebSocket proxy error: " +
+        (err instanceof Error ? err.message : String(err)),
+      { status: 502 }
+    );
   }
 
-  // Upgrade the client connection - the open handler will set up message relay
-  const upgraded = server.upgrade(request, {
-    data: { targetWs, targetPort } as WsProxyData,
-  });
+  // Track target close/error occurring between open and Bun's open(ws) callback
+  targetWs.onclose = (event) => {
+    data.targetClosed = { code: event.code, reason: event.reason };
+    if (data.clientWs) {
+      safeCloseWs(data.clientWs, event.code, event.reason);
+    }
+  };
+  targetWs.onerror = () => {
+    data.targetClosed = {};
+    if (data.clientWs) {
+      safeCloseWs(data.clientWs);
+    }
+  };
+
+  // Upgrade the client connection - the open handler will flush buffered messages and relay
+  const upgraded = server.upgrade(request, { data });
 
   if (!upgraded) {
-    targetWs.close();
+    safeCloseWs(targetWs);
     return new Response("WebSocket upgrade failed", { status: 500 });
   }
 
@@ -156,12 +352,25 @@ export async function proxyRequest(
 
   const url = new URL(request.url);
   const pathname = url.pathname;
-  const targetUrl = "http://localhost:" + targetPort + pathname + url.search;
+  const targetUrl =
+    "http://localhost:" + targetPort + pathname + buildUpstreamSearch(url);
 
   debug("Proxying request to: " + targetUrl);
 
   try {
     const headers = new Headers(request.headers);
+    stripHopByHopHeaders(headers);
+
+    // Strip internal deploy_share cookie before forwarding to user applications
+    const cookieHeader = headers.get("cookie");
+    if (cookieHeader && cookieHeader.includes("deploy_share=")) {
+      const cleaned = stripDeployShareCookie(cookieHeader);
+      if (cleaned) {
+        headers.set("cookie", cleaned);
+      } else {
+        headers.delete("cookie");
+      }
+    }
 
     const originalHost =
       request.headers.get("Host") || request.headers.get("X-Forwarded-Host");
@@ -187,15 +396,20 @@ export async function proxyRequest(
 
     const hasBody = request.method !== "GET" && request.method !== "HEAD";
 
-    // Buffer the body into memory before forwarding. Streaming a Request body via
-    // Bun fetch silently drops it for some content shapes; reading to a Buffer is
-    // boring and reliable. API request bodies are tiny — this is fine.
-    const bodyBuffer = hasBody ? await request.arrayBuffer() : undefined;
+    // Buffer the body into memory with a size cap before forwarding. Streaming a
+    // Request body via Bun fetch silently drops it for some content shapes.
+    let bodyBuffer: Uint8Array | undefined;
+    if (hasBody) {
+      const readResult = await readBodyWithLimit(request, MAX_PROXY_BODY_BYTES);
+      if (readResult.tooLarge) {
+        return new Response("Payload Too Large", { status: 413 });
+      }
+      bodyBuffer = readResult.body;
+    }
 
-    // The original Content-Length / Content-Encoding belongs to the source request;
-    // fetch will set them correctly from the buffered body.
+    // Let fetch compute Content-Length from the buffered body; keep Content-Encoding
+    // untouched if the client sent a compressed request body so upstream can decode it.
     headers.delete("content-length");
-    headers.delete("content-encoding");
 
     const proxyReq = new Request(targetUrl, {
       method: request.method,
@@ -212,6 +426,7 @@ export async function proxyRequest(
     });
 
     const responseHeaders = new Headers(response.headers);
+    stripHopByHopHeaders(responseHeaders);
     // Do not inject a blanket Access-Control-Allow-Origin. Let each site set
     // its own CORS headers; injecting * here would make private sites readable
     // from any origin.

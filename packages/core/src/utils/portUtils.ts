@@ -1,23 +1,36 @@
-import { exec } from "child_process";
-import { promisify } from "util";
+import { createServer } from "net";
 import { debug, warn } from "./logging";
 
-const execAsync = promisify(exec);
-
 /**
- * Check if a port is currently in use
+ * Check if a port is currently in use on localhost (127.0.0.1).
+ * Uses a TCP bind probe instead of shelling out to lsof so it works reliably
+ * across macOS and minimal Linux hosts.
  * @param port The port number to check
  * @returns Promise<boolean> true if port is in use, false if available
  */
 export async function isPortInUse(port: number): Promise<boolean> {
-  try {
-    // Use lsof to check if port is in use
-    const { stdout } = await execAsync(`lsof -i :${port}`);
-    return stdout.trim() !== '';
-  } catch (err) {
-    // lsof returns non-zero exit code when no process is found
-    return false;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return true;
   }
+
+  return new Promise((resolve) => {
+    const server = createServer();
+    server.unref();
+
+    server.once("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "EADDRINUSE" || err.code === "EACCES") {
+        resolve(true);
+      } else {
+        resolve(false);
+      }
+    });
+
+    server.once("listening", () => {
+      server.close(() => resolve(false));
+    });
+
+    server.listen({ port, host: "127.0.0.1", exclusive: true });
+  });
 }
 
 /**

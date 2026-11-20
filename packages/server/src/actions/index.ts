@@ -25,6 +25,7 @@ export { webhookMiddleware } from "../middleware/webhook";
 import { debug, info, warn, error } from "@keithk/deploy-core";
 import { processManager } from "../utils/process-manager";
 import { actionRegistry } from "./registry";
+import { actionScheduler } from "./scheduler";
 import { hookManager } from "./hooks";
 import { routeManager } from "./routes";
 
@@ -34,6 +35,7 @@ export { buildSite } from "./discovery";
 // Set up circular dependencies
 actionRegistry.setHookManager(hookManager);
 actionRegistry.setRouteManager(routeManager);
+actionRegistry.setScheduler(actionScheduler);
 
 /**
  * Initialize the action system
@@ -152,31 +154,12 @@ export async function executeCommand(
       stderr: "pipe"
     });
 
-    // Collect stdout and stderr
-    let stdout = "";
-    let stderr = "";
-
-    if (proc.stdout) {
-      const reader = proc.stdout.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const text = new TextDecoder().decode(value);
-        stdout += text;
-      }
-    }
-
-    if (proc.stderr) {
-      const reader = proc.stderr.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const text = new TextDecoder().decode(value);
-        stderr += text;
-      }
-    }
-
-    const exitCode = await proc.exited;
+    // Drain stdout and stderr concurrently with process exit to prevent pipe deadlocks
+    const [stdout, stderr, exitCode] = await Promise.all([
+      proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
+      proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
+      proc.exited
+    ]);
 
     if (exitCode === 0) {
       return {

@@ -1,5 +1,6 @@
 import { join } from "path";
 import type { SiteConfig } from "@keithk/deploy-core";
+import { resolveSafeStaticPath } from "../routing/subdomainRouter";
 
 /**
  * Creates a handler for static sites.
@@ -10,7 +11,12 @@ import type { SiteConfig } from "@keithk/deploy-core";
 export function createStaticSiteHandler(site: SiteConfig) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
-    const filePath = join(site.path, url.pathname);
+    const safe = resolveSafeStaticPath(site.path, url.pathname);
+    if ("error" in safe) {
+      return safe.error;
+    }
+
+    const filePath = safe.path;
     const fileObj = Bun.file(filePath);
 
     if (await fileObj.exists()) {

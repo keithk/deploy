@@ -1,7 +1,7 @@
 // ABOUTME: Reports host-level CPU, memory, disk, load, and uptime statistics.
 // ABOUTME: Keeps the existing Deploy process status fields for API compatibility.
 
-import { statfsSync } from "node:fs";
+import { readFileSync, statfsSync } from "node:fs";
 import {
   cpus,
   freemem,
@@ -49,6 +49,28 @@ function getCpuUsage(): { usage_pct: number; cores: number } {
   };
 }
 
+/**
+ * On Linux, os.freemem() excludes reclaimable page cache/buffers, making a
+ * healthy host look nearly out of RAM. Prefer MemAvailable from /proc/meminfo.
+ */
+function getAvailableMemory(totalMemory: number): number {
+  if (platform() === "linux") {
+    try {
+      const meminfo = readFileSync("/proc/meminfo", "utf8");
+      const match = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB$/m);
+      if (match) {
+        const bytes = Number(match[1]) * 1024;
+        if (Number.isFinite(bytes) && bytes >= 0) {
+          return Math.min(bytes, totalMemory);
+        }
+      }
+    } catch {
+      // Fall through to os.freemem()
+    }
+  }
+  return freemem();
+}
+
 function getDiskUsage(path: string) {
   try {
     const stats = statfsSync(path);
@@ -77,8 +99,8 @@ export function handleGetServerStatus(storagePath: string): Response {
   try {
     const cpu = getCpuUsage();
     const totalMemory = totalmem();
-    const availableMemory = freemem();
-    const usedMemory = totalMemory - availableMemory;
+    const availableMemory = getAvailableMemory(totalMemory);
+    const usedMemory = Math.max(0, totalMemory - availableMemory);
 
     return Response.json({
       status: "running",

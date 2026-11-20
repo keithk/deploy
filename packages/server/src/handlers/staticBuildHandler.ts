@@ -1,11 +1,8 @@
 import { join } from "path";
-import { existsSync } from "fs";
 import type { SiteConfig } from "@keithk/deploy-core";
-import {
-  detectPackageManager,
-  getPackageManagerCommand
-} from "@keithk/deploy-core";
+import { detectPackageManager } from "@keithk/deploy-core";
 import { proxyRequest, startDevServer } from "../utils/proxy";
+import { resolveSafeStaticPath } from "../routing/subdomainRouter";
 
 /**
  * Creates a handler for static-build sites.
@@ -44,7 +41,12 @@ export function createStaticBuildHandler(
     // Return a static file handler
     return async (request: Request): Promise<Response> => {
       const url = new URL(request.url);
-      const filePath = join(buildDirPath, url.pathname);
+      const safe = resolveSafeStaticPath(buildDirPath, url.pathname);
+      if ("error" in safe) {
+        return safe.error;
+      }
+
+      const filePath = safe.path;
       const fileObj = Bun.file(filePath);
 
       if (await fileObj.exists()) {

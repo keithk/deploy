@@ -18,11 +18,10 @@ import { handleAuthApi } from "./auth";
 import { handleComposeApi } from "./compose";
 import { handleGetServerStatus } from "./server-status";
 import { handleDeployGroupsApi } from "./deploy-groups";
-import { requireAuth } from "../middleware/auth";
+import { checkCsrfOrigin, requireAuth } from "../middleware/auth";
 
 /**
- * GET /api/sites/:name/status — public, no auth required.
- * Used by the wake screen to poll site status.
+ * GET /api/sites/:name/status — authenticated status lookup.
  */
 function handleSiteStatus(siteName: string): Response {
   const site = siteModel.findByName(siteName);
@@ -102,8 +101,15 @@ export async function handleCreateSite(
     }
     const { name, type = "static", force = false } = body;
 
-    if (!name) {
-      return new Response(JSON.stringify({ error: "Site name is required" }), {
+    if (!name || typeof name !== "string" || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(name)) {
+      return new Response(JSON.stringify({ error: "Valid site name is required" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    if (typeof type !== "string" || !/^[a-z0-9-]+$/i.test(type)) {
+      return new Response(JSON.stringify({ error: "Invalid site type" }), {
         status: 400,
         headers: { "Content-Type": "application/json" },
       });
@@ -128,17 +134,24 @@ export async function handleCreateSite(
       }
     );
 
-    await proc.exited;
+    const [, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
 
-    if (proc.exitCode === 0) {
+    if (exitCode === 0) {
       return new Response(JSON.stringify({ success: true, name, type }), {
         headers: { "Content-Type": "application/json" },
       });
     } else {
-      return new Response(JSON.stringify({ error: "Failed to create site" }), {
-        status: 500,
-        headers: { "Content-Type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({ error: "Failed to create site", details: stderr.trim() || undefined }),
+        {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        }
+      );
     }
   } catch (error) {
     console.error("Error creating site:", error);
@@ -268,14 +281,17 @@ export async function handleBuildSite(
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-    await proc.exited;
+    const [, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
 
-    if (proc.exitCode === 0) {
+    if (exitCode === 0) {
       return new Response(JSON.stringify({ success: true }), {
         headers: { "Content-Type": "application/json" },
       });
     } else {
-      const stderr = await new Response(proc.stderr).text();
       return new Response(
         JSON.stringify({ error: "Build failed", details: stderr }),
         {
@@ -325,14 +341,17 @@ export async function handleRunSiteCommand(
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-    await proc.exited;
+    const [, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
 
-    if (proc.exitCode === 0) {
+    if (exitCode === 0) {
       return new Response(JSON.stringify({ success: true }), {
         headers: { "Content-Type": "application/json" },
       });
     } else {
-      const stderr = await new Response(proc.stderr).text();
       return new Response(
         JSON.stringify({ error: "Command failed", details: stderr }),
         {
@@ -379,15 +398,21 @@ export async function handleApiRequest(
     return null; // Handled in createServer.ts before API routing
   }
 
-  // Site status endpoint is unauthenticated (called from public wake screen)
-  if (firstPart === "sites" && apiParts.length === 3 && apiParts[2] === "status" && method === "GET") {
-    return handleSiteStatus(apiParts[1]);
-  }
-
   // All other API endpoints require authentication
   const authResponse = requireAuth(request);
   if (authResponse) {
     return authResponse;
+  }
+
+  // Protect cookie-authenticated mutations against cross-origin CSRF
+  const csrfResponse = checkCsrfOrigin(request);
+  if (csrfResponse) {
+    return csrfResponse;
+  }
+
+  // Authenticated site status endpoint
+  if (firstPart === "sites" && apiParts.length === 3 && apiParts[2] === "status" && method === "GET") {
+    return handleSiteStatus(apiParts[1]);
   }
 
   // Route to settings API

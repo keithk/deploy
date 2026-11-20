@@ -34,18 +34,19 @@ export interface ProcessRegistryEntry {
  * Process Model for managing process records in the database
  */
 export class ProcessModel {
-  private db: Database;
+  private initializedDbs = new WeakSet<Database>();
 
-  constructor() {
-    this.db = Database.getInstance();
-    this.up();
+  private get db(): Database {
+    const instance = Database.getInstance();
+    if (!this.initializedDbs.has(instance)) {
+      this.initializedDbs.add(instance);
+      this.createTable(instance);
+    }
+    return instance;
   }
 
-  /**
-   * Create the processes table if it doesn't exist
-   */
-  public up(): void {
-    this.db.run(`
+  private createTable(database: Database): void {
+    database.run(`
       CREATE TABLE IF NOT EXISTS processes (
         id TEXT PRIMARY KEY,
         site TEXT NOT NULL,
@@ -60,9 +61,16 @@ export class ProcessModel {
     `);
 
     // Create an index on the status column for faster queries
-    this.db.run(`
+    database.run(`
       CREATE INDEX IF NOT EXISTS idx_processes_status ON processes(status)
     `);
+  }
+
+  /**
+   * Create the processes table if it doesn't exist
+   */
+  public up(): void {
+    this.createTable(Database.getInstance());
   }
 
   /**

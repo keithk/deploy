@@ -142,25 +142,26 @@ export async function executeCommand(
       };
     }
 
+    // Merge process.env with options.env so PATH and system vars are preserved
+    const mergedEnv =
+      options.env && Object.keys(options.env).length > 0
+        ? { ...process.env, ...options.env }
+        : process.env;
+
     // Use Bun.spawn instead of spawnSync
     const proc = Bun.spawn([cmd, ...args], {
       cwd: options.cwd,
-      // Only use the provided environment if it's specified
-      // Otherwise, fall back to process.env
-      env:
-        options.env && Object.keys(options.env).length > 0
-          ? options.env
-          : process.env,
+      env: mergedEnv,
       stdout: "pipe",
       stderr: "pipe"
     });
 
-    // Collect stdout and stderr
-    const stdout = await new Response(proc.stdout).text();
-    const stderr = await new Response(proc.stderr).text();
-
-    // Wait for process to exit and get exit code
-    const exitCode = await proc.exited;
+    // Drain stdout and stderr concurrently with process exit to prevent pipe deadlocks
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited
+    ]);
 
     if (exitCode !== 0) {
       return {

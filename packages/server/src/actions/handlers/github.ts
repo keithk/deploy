@@ -1,4 +1,4 @@
-import { join } from "path";
+import { basename, join } from "path";
 import type {
   Action,
   ActionContext,
@@ -7,12 +7,12 @@ import type {
   SiteConfig
 } from "@keithk/deploy-core";
 import { buildSite } from "../discovery";
-import { createHmac } from "crypto";
+import { createHmac, timingSafeEqual } from "crypto";
 import { processManager } from "../../utils/process-manager";
 import { debug, info, warn } from "@keithk/deploy-core";
 
 /**
- * Verify the GitHub webhook signature
+ * Verify the GitHub webhook signature using constant-time comparison
  * @param payload The webhook payload
  * @param signature The signature from the X-Hub-Signature-256 header
  * @param secret The webhook secret
@@ -23,21 +23,30 @@ export function verifyGitHubSignature(
   signature: string | null,
   secret: string
 ): boolean {
-  if (!signature) {
+  if (!signature || !secret) {
     return false;
   }
 
-  // Remove 'sha256=' prefix
-  const sig = signature.startsWith("sha256=")
-    ? signature.substring(7)
-    : signature;
+  // Require 'sha256=' prefix
+  if (!signature.startsWith("sha256=")) {
+    return false;
+  }
+  const sig = signature.substring(7);
+  if (!/^[0-9a-f]{64}$/i.test(sig)) {
+    return false;
+  }
 
   // Create HMAC
   const hmac = createHmac("sha256", secret);
   hmac.update(payload);
-  const digest = hmac.digest("hex");
+  const digest = hmac.digest();
+  const sigBuf = Buffer.from(sig, "hex");
 
-  return sig === digest;
+  if (sigBuf.length !== digest.length) {
+    return false;
+  }
+
+  return timingSafeEqual(sigBuf, digest);
 }
 
 /**
@@ -59,10 +68,12 @@ export async function gitPull(
       stdout: "pipe"
     });
 
-    // Wait for the process to complete and get output
-    const stdout = await new Response(proc.stdout).text();
-    const stderr = await new Response(proc.stderr).text();
-    const exitCode = await proc.exited;
+    // Drain stdout and stderr concurrently with process exit
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited
+    ]);
 
     if (exitCode !== 0) {
       return {
@@ -121,8 +132,9 @@ export function determineAffectedSites(
 
   // Check each site to see if any of its files were changed
   for (const site of sites) {
-    // Get the site directory name (last part of the path)
-    const siteDirName = site.path.split("/").pop() || "";
+    // Get the site directory name safely even if path has trailing slashes
+    const siteDirName = basename(site.path);
+    if (!siteDirName) continue;
 
     // Check if any changed file is in this site's directory
     const siteAffected = changedFiles.some((file) =>
@@ -149,13 +161,58 @@ async function processGitHubWebhook(
   config: { repository: string; branch: string; secret?: string }
 ): Promise<Response> {
   try {
+    // Fail closed if webhook secret is not configured
+    if (!config.secret) {
+      warn("GitHub webhook rejected: no webhook secret configured");
+      return new Response(
+        JSON.stringify({
+          success: false,
+          message: "Webhook secret is not configured"
+        }),
+        {
+          status: 403,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
+
     // Get the request body
     const rawBody = await request.text();
-    let body: any;
 
+    // Verify signature before parsing or taking action
+    const signature = request.headers.get("X-Hub-Signature-256");
+    if (!verifyGitHubSignature(rawBody, signature, config.secret)) {
+      return new Response(
+        JSON.stringify({
+          success: false,
+          message: "Invalid webhook signature"
+        }),
+        {
+          status: 401,
+          headers: { "Content-Type": "application/json" }
+        }
+      );
+    }
+
+    // Check event type if provided
+    const event = request.headers.get("X-GitHub-Event");
+    if (event === "ping") {
+      return new Response(
+        JSON.stringify({ success: true, message: "Pong" }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (event && event !== "push") {
+      return new Response(
+        JSON.stringify({ success: true, message: `Ignored event: ${event}` }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    let body: any;
     try {
       body = JSON.parse(rawBody);
-    } catch (error) {
+    } catch {
       return new Response(
         JSON.stringify({
           success: false,
@@ -170,30 +227,32 @@ async function processGitHubWebhook(
       );
     }
 
-    // Get the signature from headers
-    const signature = request.headers.get("X-Hub-Signature-256");
-
-    // Verify signature if secret is provided
-    if (config.secret) {
-      const isValid = verifyGitHubSignature(rawBody, signature, config.secret);
-
-      if (!isValid) {
-        return new Response(
-          JSON.stringify({
-            success: false,
-            message: "Invalid webhook signature"
-          }),
-          {
-            status: 401,
-            headers: {
-              "Content-Type": "application/json"
-            }
-          }
-        );
-      }
+    // Verify repository and branch match configuration when present in payload
+    if (
+      config.repository &&
+      body.repository?.full_name &&
+      body.repository.full_name.toLowerCase() !== config.repository.toLowerCase()
+    ) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          message: `Ignored push for repository ${body.repository.full_name}`
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
     }
 
-    // Git pull the entire repository (always from main)
+    if (config.branch && body.ref && body.ref !== `refs/heads/${config.branch}`) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          message: `Ignored push for ref ${body.ref}`
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
+    // Git pull the entire repository
     const repoPath = join(context.rootDir, "..");
     const pullResult = await gitPull(repoPath);
 

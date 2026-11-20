@@ -10,6 +10,7 @@ export class ActionRegistry {
   private actions: Map<string, Action> = new Map();
   private hookManager?: any; // Will be set after import to avoid circular dependency
   private routeManager?: any; // Will be set after import to avoid circular dependency
+  private scheduler?: { stopScheduledAction(actionId: string): void };
 
   /**
    * Set the hook manager instance
@@ -28,12 +29,20 @@ export class ActionRegistry {
   }
 
   /**
+   * Set the scheduler instance
+   */
+  setScheduler(scheduler: { stopScheduledAction(actionId: string): void }): void {
+    this.scheduler = scheduler;
+  }
+
+  /**
    * Register an action with the registry
    * @param action The action to register
    */
   register(action: Action): void {
     if (this.actions.has(action.id)) {
-      warn(`Action with ID ${action.id} already exists. Overwriting.`);
+      warn(`Action with ID ${action.id} already exists. Replacing previous registration.`);
+      this.unregister(action.id);
     }
 
     this.actions.set(action.id, action);
@@ -204,6 +213,11 @@ export class ActionRegistry {
       for (const route of action.routes) {
         this.routeManager.unregisterRoute(route.method, route.path);
       }
+    }
+
+    // Stop any scheduled cron job for this action
+    if (this.scheduler) {
+      this.scheduler.stopScheduledAction(id);
     }
 
     // Remove from registry

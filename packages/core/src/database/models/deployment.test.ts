@@ -112,7 +112,7 @@ describe("DeploymentModel", () => {
     });
 
     test("keeps the most recent deployments and deletes older ones", () => {
-      const siteId = "test-site-id";
+      const siteId = makeSite("test-site-1");
 
       // Create 5 deployments
       for (let i = 0; i < 5; i++) {
@@ -130,7 +130,7 @@ describe("DeploymentModel", () => {
     });
 
     test("does not delete when count is within keepCount", () => {
-      const siteId = "test-site-id";
+      const siteId = makeSite("test-site-2");
 
       for (let i = 0; i < 3; i++) {
         deploymentModel.create({ site_id: siteId });
@@ -144,8 +144,8 @@ describe("DeploymentModel", () => {
     });
 
     test("does not affect other sites' deployments", () => {
-      const siteA = "site-a";
-      const siteB = "site-b";
+      const siteA = makeSite("site-a");
+      const siteB = makeSite("site-b");
 
       for (let i = 0; i < 4; i++) {
         deploymentModel.create({ site_id: siteA });
@@ -161,7 +161,7 @@ describe("DeploymentModel", () => {
     });
 
     test("uses parameterized queries (no SQL injection via IDs)", () => {
-      const siteId = "test-site-id";
+      const siteId = makeSite("test-site-3");
 
       for (let i = 0; i < 3; i++) {
         deploymentModel.create({ site_id: siteId });

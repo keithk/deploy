@@ -4,6 +4,7 @@
 import { randomBytes } from "crypto";
 import { settingsModel } from "@keithk/deploy-core";
 import { requireAuth } from "../middleware/auth";
+import { getGitHubToken } from "../utils/github-token";
 
 interface GitHubRepo {
   id: number;
@@ -64,7 +65,7 @@ export async function handleGitHubApi(
  * GET /api/github/status - check if GitHub token is configured
  */
 function handleStatus(): Response {
-  const token = settingsModel.get("github_token");
+  const token = getGitHubToken();
   return Response.json({
     configured: !!token,
   });
@@ -74,7 +75,7 @@ function handleStatus(): Response {
  * GET /api/github/repos - list user's GitHub repos
  */
 async function handleListRepos(): Promise<Response> {
-  const token = settingsModel.get("github_token");
+  const token = getGitHubToken();
 
   if (!token) {
     return Response.json(
@@ -160,23 +161,14 @@ function getWebhookSecret(): string {
 }
 
 /**
- * Extract owner and repo from a git URL
+ * Extract owner and repo from a git URL (preserving dots in repo names like my.site.git).
  */
-function parseGitUrl(gitUrl: string): { owner: string; repo: string } | null {
-  // Handle various formats:
-  // https://github.com/owner/repo
-  // https://github.com/owner/repo.git
-  // git@github.com:owner/repo.git
-  const httpsMatch = gitUrl.match(/github\.com\/([^/]+)\/([^/.]+)/);
-  if (httpsMatch) {
-    return { owner: httpsMatch[1], repo: httpsMatch[2] };
+export function parseGitUrl(gitUrl: string): { owner: string; repo: string } | null {
+  const cleaned = gitUrl.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/i, "");
+  const match = cleaned.match(/github\.com[/:]([^/\s]+)\/([^/\s]+)$/i);
+  if (match) {
+    return { owner: match[1], repo: match[2] };
   }
-
-  const sshMatch = gitUrl.match(/github\.com:([^/]+)\/([^/.]+)/);
-  if (sshMatch) {
-    return { owner: sshMatch[1], repo: sshMatch[2] };
-  }
-
   return null;
 }
 
@@ -192,7 +184,7 @@ function getWebhookUrl(): string {
  * POST /api/github/webhooks - create a webhook on a GitHub repo
  */
 async function handleCreateWebhook(request: Request): Promise<Response> {
-  const token = settingsModel.get("github_token");
+  const token = getGitHubToken();
   if (!token) {
     return Response.json(
       { error: "GitHub token not configured" },
@@ -308,7 +300,7 @@ async function handleCreateWebhook(request: Request): Promise<Response> {
  * DELETE /api/github/webhooks - delete a webhook from a GitHub repo
  */
 async function handleDeleteWebhook(request: Request): Promise<Response> {
-  const token = settingsModel.get("github_token");
+  const token = getGitHubToken();
   if (!token) {
     return Response.json(
       { error: "GitHub token not configured" },

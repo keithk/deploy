@@ -1,13 +1,19 @@
 // ABOUTME: REST API endpoint for server settings.
 // ABOUTME: Provides domain configuration, GitHub token, and other server-level settings.
 
-import { encrypt, settingsModel, updateCaddyConfig } from "@keithk/deploy-core";
+import {
+  encrypt,
+  isValidHostname,
+  settingsModel,
+  updateCaddyConfig,
+} from "@keithk/deploy-core";
 import {
   DATABASE_URL_SETTING,
   describeDatabaseServer,
   getDatabaseServerUrl,
   isPostgresUrl,
 } from "../services/database";
+import { getGitHubToken, setGitHubToken } from "../utils/github-token";
 
 /**
  * Handle /api/settings requests
@@ -24,7 +30,7 @@ export async function handleSettingsApi(
     const settings = settingsModel.getAll();
     return Response.json({
       domain: settings.domain || process.env.PROJECT_DOMAIN || "localhost",
-      github_configured: !!settings.github_token,
+      github_configured: !!getGitHubToken(),
       ...databaseServerSummary(),
       primary_site: settings.primary_site || null,
       // Build resource settings
@@ -43,13 +49,27 @@ export async function handleSettingsApi(
     let body: Record<string, any>;
     try {
       body = await request.json();
+    } catch {
+      return Response.json(
+        { error: "Invalid request body" },
+        { status: 400 }
+      );
+    }
 
-      // Handle github_token
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return Response.json(
+        { error: "Invalid request body" },
+        { status: 400 }
+      );
+    }
+
+    try {
+      // Handle github_token (encrypted at rest)
       if (body.github_token !== undefined) {
-        if (body.github_token) {
-          settingsModel.set("github_token", body.github_token);
+        if (typeof body.github_token === "string" && body.github_token.trim()) {
+          setGitHubToken(body.github_token.trim());
         } else {
-          settingsModel.delete("github_token");
+          setGitHubToken(null);
         }
       }
 
@@ -71,7 +91,7 @@ export async function handleSettingsApi(
       // Handle primary_site
       if (body.primary_site !== undefined) {
         if (body.primary_site) {
-          settingsModel.set("primary_site", body.primary_site);
+          settingsModel.set("primary_site", String(body.primary_site).trim());
         } else {
           settingsModel.delete("primary_site");
         }
@@ -81,11 +101,18 @@ export async function handleSettingsApi(
       let caddyMessage: string | undefined;
       if (body.domain !== undefined) {
         if (body.domain) {
-          settingsModel.set("domain", body.domain);
+          const domain = String(body.domain).trim().toLowerCase();
+          if (typeof isValidHostname === "function" && !isValidHostname(domain)) {
+            return Response.json(
+              { error: "Invalid domain hostname" },
+              { status: 400 }
+            );
+          }
+          settingsModel.set("domain", domain);
 
           // Regenerate Caddyfile with new domain
           const caddyResult = await updateCaddyConfig({
-            domain: body.domain,
+            domain,
             sitesDir: process.env.ROOT_DIR || "./sites",
             port: parseInt(process.env.PORT || "3000", 10),
           });
@@ -99,7 +126,7 @@ export async function handleSettingsApi(
       // Handle build resource settings
       if (body.build_nice_level !== undefined) {
         const level = parseInt(body.build_nice_level, 10);
-        if (level >= 0 && level <= 19) {
+        if (Number.isInteger(level) && level >= 0 && level <= 19) {
           settingsModel.set("build_nice_level", String(level));
         }
       }
@@ -112,7 +139,7 @@ export async function handleSettingsApi(
 
       if (body.build_max_parallelism !== undefined) {
         const parallelism = parseInt(body.build_max_parallelism, 10);
-        if (parallelism >= 1 && parallelism <= 16) {
+        if (Number.isInteger(parallelism) && parallelism >= 1 && parallelism <= 16) {
           settingsModel.set("build_max_parallelism", String(parallelism));
         }
       }
@@ -132,7 +159,7 @@ export async function handleSettingsApi(
       return Response.json({
         success: true,
         domain: settingsModel.get("domain") || process.env.PROJECT_DOMAIN || "localhost",
-        github_configured: !!settingsModel.get("github_token"),
+        github_configured: !!getGitHubToken(),
         ...databaseServerSummary(),
         primary_site: settingsModel.get("primary_site") || null,
         build_nice_level: parseInt(settingsModel.get("build_nice_level") || "10", 10),
@@ -142,10 +169,10 @@ export async function handleSettingsApi(
         sleep_after_minutes_default: parseInt(settingsModel.get("sleep_after_minutes_default") || "30", 10),
         caddy_updated: caddyMessage,
       });
-    } catch (error) {
+    } catch (err) {
       return Response.json(
-        { error: "Invalid request body" },
-        { status: 400 }
+        { error: err instanceof Error ? err.message : "Failed to update settings" },
+        { status: 500 }
       );
     }
   }

@@ -12,19 +12,18 @@ export async function createDynamicSiteHandler(
   site: SiteConfig
 ): Promise<(request: Request) => Promise<Response>> {
   try {
-    let entryPath = site.entryPoint
-      ? join(site.path, site.entryPoint + ".ts")
-      : join(site.path, "index.ts");
+    const rawEntry = site.entryPoint || "index";
+    const hasExt = /\.(ts|js|mjs)$/.test(rawEntry);
+    let entryPath = join(site.path, hasExt ? rawEntry : `${rawEntry}.ts`);
 
-    // Check for JS files if TS file doesn't exist
-    if (
-      !entryPath.endsWith(".ts") &&
-      !entryPath.endsWith(".js") &&
-      !entryPath.endsWith(".mjs")
-    ) {
-      const jsPath = entryPath.replace(/\.ts$/, ".js");
-      if (existsSync(jsPath)) {
-        entryPath = jsPath;
+    // Check for JS/MJS files if TS file doesn't exist
+    if (!hasExt && !existsSync(entryPath)) {
+      for (const ext of [".js", ".mjs"]) {
+        const candidate = join(site.path, `${rawEntry}${ext}`);
+        if (existsSync(candidate)) {
+          entryPath = candidate;
+          break;
+        }
       }
     }
 

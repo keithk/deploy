@@ -2,6 +2,7 @@
 // ABOUTME: Validates CRUD operations, deployment triggers, share links, and env var updates.
 
 import { describe, test, expect, beforeEach, mock } from "bun:test";
+import { mockModuleScoped } from "./helpers/mock-module";
 
 // Mock data
 const mockSite = {
@@ -49,7 +50,7 @@ let mockShareLinkCreate: ReturnType<typeof mock>;
 let mockSessionFindByToken: ReturnType<typeof mock>;
 let mockDeploySite: ReturnType<typeof mock>;
 
-mock.module("@keithk/deploy-core", () => {
+await mockModuleScoped("@keithk/deploy-core", () => {
   mockSiteCreate = mock((data: any) => ({
     ...mockSite,
     name: data.name,
@@ -113,10 +114,6 @@ mock.module("@keithk/deploy-core", () => {
     containerMetricModel: {
       findLatestBySiteIds: mockMetricsFindLatestBySiteIds,
     },
-    logModel: {
-      findBySiteId: mock(() => []),
-      findBySiteIdAndType: mock(() => []),
-    },
     shareLinkModel: {
       create: mockShareLinkCreate,
     },
@@ -125,12 +122,14 @@ mock.module("@keithk/deploy-core", () => {
     },
     logModel: {
       append: () => {},
-      findBySiteId: () => [],
+      findBySiteId: mock(() => []),
+      findBySiteIdAndType: mock(() => []),
       pruneOldLogs: () => {},
     },
     settingsModel: {
       get: () => undefined,
       set: () => {},
+      delete: () => false,
     },
     parseCustomDomains: (site: any) => {
       try {
@@ -160,11 +159,14 @@ mockDeploySite = mock((siteId: string) =>
   Promise.resolve({ success: true })
 );
 
-mock.module("../src/services/deploy", () => {
-  return {
+await mockModuleScoped(
+  "../src/services/deploy",
+  () => ({
     deploySite: mockDeploySite,
-  };
-});
+    cancelActiveSiteDeployments: mock(() => 0),
+  }),
+  import.meta.dir
+);
 
 const mockAttachDatabase = mock((site: any) =>
   Promise.resolve({ ...site, database_name: "site_test_site", database_url: "postgres://site_test_site:pw@db/site_test_site" })
@@ -173,12 +175,14 @@ const mockDetachDatabase = mock((site: any, options?: { drop?: boolean }) =>
   Promise.resolve({ ...site, database_url: null, database_name: options?.drop ? null : site.database_name })
 );
 
-mock.module("../src/services/database", () => {
-  return {
+await mockModuleScoped(
+  "../src/services/database",
+  () => ({
     attachDatabase: mockAttachDatabase,
     detachDatabase: mockDetachDatabase,
-  };
-});
+  }),
+  import.meta.dir
+);
 
 // Import after mocking
 const { handleSitesApi } = await import("../src/api/sites");

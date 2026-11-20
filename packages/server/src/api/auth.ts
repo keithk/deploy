@@ -9,6 +9,63 @@ import {
 } from "../middleware/auth";
 
 const PASSWORD_HASH_KEY = "password_hash";
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 10;
+
+interface LoginAttemptRecord {
+  count: number;
+  resetAt: number;
+}
+
+const loginAttempts = new Map<string, LoginAttemptRecord>();
+let setupInProgress = false;
+
+function getClientKey(request: Request): string {
+  const forwarded = request.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const parts = forwarded.split(",").map((p) => p.trim()).filter(Boolean);
+    if (parts.length > 0) {
+      return parts[parts.length - 1];
+    }
+  }
+  return request.headers.get("x-real-ip")?.trim() || "local";
+}
+
+function checkLoginRateLimit(clientKey: string): number | null {
+  const now = Date.now();
+  const record = loginAttempts.get(clientKey);
+  if (!record) return null;
+  if (now >= record.resetAt) {
+    loginAttempts.delete(clientKey);
+    return null;
+  }
+  if (record.count >= LOGIN_MAX_ATTEMPTS) {
+    return Math.max(1, Math.ceil((record.resetAt - now) / 1000));
+  }
+  return null;
+}
+
+function recordFailedLogin(clientKey: string): void {
+  const now = Date.now();
+  // Prune expired entries opportunistically to keep memory bounded
+  if (loginAttempts.size > 1000) {
+    for (const [k, v] of loginAttempts.entries()) {
+      if (now >= v.resetAt) {
+        loginAttempts.delete(k);
+      }
+    }
+  }
+  const existing = loginAttempts.get(clientKey);
+  if (!existing || now >= existing.resetAt) {
+    loginAttempts.set(clientKey, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
+  } else {
+    existing.count += 1;
+  }
+}
+
+export function resetLoginRateLimit(): void {
+  loginAttempts.clear();
+}
 
 /**
  * Handle /api/auth/* requests.
@@ -59,22 +116,33 @@ async function handleLogin(request: Request): Promise<Response> {
     );
   }
 
-  let body: { password?: string };
+  const clientKey = getClientKey(request);
+  const retryAfter = checkLoginRateLimit(clientKey);
+  if (retryAfter !== null) {
+    return Response.json(
+      { error: "Too many failed login attempts. Please try again later." },
+      { status: 429, headers: { "Retry-After": String(retryAfter) } }
+    );
+  }
+
+  let body: { password?: unknown };
   try {
     body = await request.json();
   } catch {
     return Response.json({ error: "Invalid request body" }, { status: 400 });
   }
 
-  if (!body.password) {
+  if (!body || typeof body.password !== "string" || body.password.length === 0) {
     return Response.json({ error: "Password is required" }, { status: 400 });
   }
 
   const valid = await Bun.password.verify(body.password, passwordHash);
   if (!valid) {
+    recordFailedLogin(clientKey);
     return Response.json({ error: "Invalid password" }, { status: 401 });
   }
 
+  loginAttempts.delete(clientKey);
   const session = sessionModel.create(7);
   const cookie = createSessionCookie(session.token);
 
@@ -109,39 +177,58 @@ async function handleCheck(request: Request): Promise<Response> {
 }
 
 async function handleSetup(request: Request): Promise<Response> {
-  // Only allow setup if no password exists yet
-  if (isPasswordConfigured()) {
+  // Only allow setup if no password exists yet and no setup is in progress
+  if (isPasswordConfigured() || setupInProgress) {
     return Response.json(
       { error: "Password already configured. Use the CLI to change it." },
       { status: 403 }
     );
   }
 
-  let body: { password?: string };
+  let body: { password?: unknown };
   try {
     body = await request.json();
   } catch {
     return Response.json({ error: "Invalid request body" }, { status: 400 });
   }
 
-  if (!body.password || body.password.length < 8) {
+  if (!body || typeof body.password !== "string" || body.password.length < 8) {
     return Response.json(
       { error: "Password must be at least 8 characters" },
       { status: 400 }
     );
   }
 
-  const hash = await Bun.password.hash(body.password, {
-    algorithm: "argon2id",
-  });
-  settingsModel.set(PASSWORD_HASH_KEY, hash);
+  // Re-check right before acquiring lock so concurrent requests cannot race
+  if (isPasswordConfigured() || setupInProgress) {
+    return Response.json(
+      { error: "Password already configured. Use the CLI to change it." },
+      { status: 403 }
+    );
+  }
 
-  // Create a session so the user is logged in immediately
-  const session = sessionModel.create(7);
-  const cookie = createSessionCookie(session.token);
+  setupInProgress = true;
+  try {
+    const hash = await Bun.password.hash(body.password, {
+      algorithm: "argon2id",
+    });
+    if (isPasswordConfigured()) {
+      return Response.json(
+        { error: "Password already configured. Use the CLI to change it." },
+        { status: 403 }
+      );
+    }
+    settingsModel.set(PASSWORD_HASH_KEY, hash);
 
-  return Response.json(
-    { success: true },
-    { headers: { "Set-Cookie": cookie } }
-  );
+    // Create a session so the user is logged in immediately
+    const session = sessionModel.create(7);
+    const cookie = createSessionCookie(session.token);
+
+    return Response.json(
+      { success: true },
+      { headers: { "Set-Cookie": cookie } }
+    );
+  } finally {
+    setupInProgress = false;
+  }
 }

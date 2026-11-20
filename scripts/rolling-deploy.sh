@@ -32,13 +32,16 @@ RETRY_INTERVAL=2
 # The server restarts mid-run, so in-memory status can't survive — the file can.
 write_status() {
   local status="$1" message="$2" completed="${3:-}"
+  mkdir -p "$(dirname "$STATUS_FILE")"
+  local tmp_file="${STATUS_FILE}.tmp.$$"
   if [ -n "$completed" ]; then
     printf '{"status":"%s","message":"%s","startedAt":"%s","completedAt":"%s"}\n' \
-      "$status" "$message" "$STARTED_AT" "$completed" > "$STATUS_FILE"
+      "$status" "$message" "$STARTED_AT" "$completed" > "$tmp_file"
   else
     printf '{"status":"%s","message":"%s","startedAt":"%s"}\n' \
-      "$status" "$message" "$STARTED_AT" > "$STATUS_FILE"
+      "$status" "$message" "$STARTED_AT" > "$tmp_file"
   fi
+  mv -f "$tmp_file" "$STATUS_FILE"
 }
 
 fail() {

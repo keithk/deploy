@@ -2,6 +2,7 @@
 // ABOUTME: Validates session extraction, validation, and site access control logic.
 
 import { describe, test, expect, beforeEach, mock } from "bun:test";
+import { mockModuleScoped } from "./helpers/mock-module";
 
 // Mock the core module before importing auth middleware
 const mockSession = {
@@ -38,7 +39,7 @@ let mockSessionFindByToken: ReturnType<typeof mock>;
 let mockSiteFindByName: ReturnType<typeof mock>;
 let mockShareLinkFindByToken: ReturnType<typeof mock>;
 
-mock.module("@keithk/deploy-core", () => {
+await mockModuleScoped("@keithk/deploy-core", () => {
   mockSessionFindByToken = mock((token: string) => {
     if (token === "valid-token-123") {
       return mockSession;

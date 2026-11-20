@@ -9,7 +9,7 @@ interface InputOptions {
 }
 
 class DeployInputDialog extends HTMLElement {
-  private title: string = '';
+  private dialogTitle: string = '';
   private placeholder: string = '';
   private initialValue: string = '';
   private submitText: string = 'OK';
@@ -17,7 +17,7 @@ class DeployInputDialog extends HTMLElement {
   private resolve: ((value: string | null) => void) | null = null;
 
   connectedCallback() {
-    this.title = this.getAttribute('dialog-title') || 'Input';
+    this.dialogTitle = this.getAttribute('dialog-title') || 'Input';
     this.placeholder = this.getAttribute('placeholder') || '';
     this.initialValue = this.getAttribute('initial-value') || '';
     this.submitText = this.getAttribute('submit-text') || 'OK';
@@ -59,7 +59,7 @@ class DeployInputDialog extends HTMLElement {
       <div class="modal-backdrop" id="input-overlay" role="dialog" aria-modal="true" aria-labelledby="input-title">
         <div class="modal" style="max-width: 400px;">
           <div class="modal-header">
-            <h2 class="modal-title" id="input-title">${this.escapeHtml(this.title)}</h2>
+            <h2 class="modal-title" id="input-title">${this.escapeHtml(this.dialogTitle)}</h2>
           </div>
           <form id="input-form">
             <div class="modal-body">

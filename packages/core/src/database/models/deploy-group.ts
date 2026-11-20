@@ -7,10 +7,8 @@ import type { DeployGroup, DeployGroupWithSites, Site } from "../schema";
 import { decryptSiteEnvVars } from "./site";
 
 export class DeployGroupModel {
-  private db: Database;
-
-  constructor() {
-    this.db = Database.getInstance();
+  private get db(): Database {
+    return Database.getInstance();
   }
 
   public create(name: string, siteIds: string[] = []): DeployGroupWithSites {

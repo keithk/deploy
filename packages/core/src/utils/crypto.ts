@@ -56,6 +56,15 @@ export function encrypt(plaintext: string): string {
   return `${PREFIX}${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
 }
 
+const HEX_RE = /^[0-9a-f]+$/i;
+
+/**
+ * True when a string carries the encrypted-at-rest prefix.
+ */
+export function isEncryptedValue(value: string): boolean {
+  return value.startsWith(PREFIX);
+}
+
 /**
  * Decrypt a string produced by `encrypt()`.
  * If the input doesn't start with `enc:`, it's treated as plaintext (backward compat
@@ -82,11 +91,29 @@ export function decrypt(value: string): string {
     throw new Error("Malformed encrypted value (expected enc:<iv>:<tag>:<ciphertext>)");
   }
 
-  const iv = Buffer.from(parts[0], "hex");
-  const tag = Buffer.from(parts[1], "hex");
-  const ciphertext = Buffer.from(parts[2], "hex");
+  const [ivHex, tagHex, ciphertextHex] = parts;
+  if (
+    !HEX_RE.test(ivHex) ||
+    !HEX_RE.test(tagHex) ||
+    (ciphertextHex.length > 0 && !HEX_RE.test(ciphertextHex))
+  ) {
+    throw new Error("Malformed encrypted value (non-hex encoding)");
+  }
 
-  const decipher = createDecipheriv(ALGORITHM, key, iv);
+  const iv = Buffer.from(ivHex, "hex");
+  const tag = Buffer.from(tagHex, "hex");
+  const ciphertext = Buffer.from(ciphertextHex, "hex");
+
+  if (iv.length !== IV_LENGTH) {
+    throw new Error(`Invalid IV length: expected ${IV_LENGTH} bytes, got ${iv.length}`);
+  }
+  if (tag.length !== TAG_LENGTH) {
+    throw new Error(`Invalid auth tag length: expected ${TAG_LENGTH} bytes, got ${tag.length}`);
+  }
+
+  const decipher = createDecipheriv(ALGORITHM, key, iv, {
+    authTagLength: TAG_LENGTH,
+  });
   decipher.setAuthTag(tag);
 
   const decrypted = Buffer.concat([

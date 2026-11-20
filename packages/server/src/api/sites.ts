@@ -6,17 +6,26 @@ import {
   shareLinkModel,
   logModel,
   containerMetricModel,
+  settingsModel,
   parseBuildSources,
+  isValidHostname,
   error,
   info,
 } from "@keithk/deploy-core";
 import { requireAuth } from "../middleware/auth";
-import { deploySite } from "../services/deploy";
+import { deploySite, cancelActiveSiteDeployments } from "../services/deploy";
+import { wakeSite } from "../services/wake";
 import { attachDatabase, detachDatabase } from "../services/database";
 import { teardownSite, getSiteLogs } from "../services/site-ops";
 import { validateBuildSources } from "../services/overlay";
 import { parseComposeFile, ComposeError } from "./compose";
 import type { BuildSource } from "@keithk/deploy-core";
+
+const SITE_NAME_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export function isValidSiteName(name: string): boolean {
+  return SITE_NAME_REGEX.test(name);
+}
 
 /**
  * Handle all /api/sites/* requests
@@ -79,6 +88,11 @@ export async function handleSitesApi(
     return handleDeploySite(siteId);
   }
 
+  // POST /api/sites/:id/wake - Wake a sleeping site
+  if (method === "POST" && subResource === "wake") {
+    return handleWakeSite(siteId);
+  }
+
   // GET /api/sites/:id/logs - Get site logs
   if (method === "GET" && subResource === "logs") {
     return handleGetLogs(siteId, request);
@@ -124,10 +138,11 @@ export async function handleSitesApi(
 
 /**
  * Site fields safe to return to the dashboard and MCP. The connection string
- * carries the site's database password, so only its presence is exposed.
+ * carries the site's database password and env_vars may carry secrets, so only
+ * database attachment is exposed here (env vars have their own dedicated endpoint).
  */
-function publicSite<T extends { database_url?: string | null }>(site: T) {
-  const { database_url, ...rest } = site;
+function publicSite<T extends { database_url?: string | null; env_vars?: string }>(site: T) {
+  const { database_url, env_vars: _envVars, ...rest } = site;
   return { ...rest, database_attached: !!database_url };
 }
 
@@ -270,12 +285,41 @@ async function handleCreateSite(request: Request): Promise<Response> {
     return Response.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
-  if (!body.name) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  if (!body.name || typeof body.name !== "string") {
     return Response.json({ error: "name is required" }, { status: 400 });
   }
 
+  const normalizedName = body.name.trim().toLowerCase();
+  if (!isValidSiteName(normalizedName)) {
+    return Response.json(
+      {
+        error:
+          "name must be a valid DNS label (1-63 lowercase letters, digits, or internal hyphens)",
+      },
+      { status: 400 }
+    );
+  }
+
+  if (
+    body.sleep_after_minutes !== undefined &&
+    body.sleep_after_minutes !== null &&
+    (typeof body.sleep_after_minutes !== "number" ||
+      !Number.isInteger(body.sleep_after_minutes) ||
+      body.sleep_after_minutes < 1 ||
+      body.sleep_after_minutes > 1440)
+  ) {
+    return Response.json(
+      { error: "sleep_after_minutes must be an integer between 1 and 1440" },
+      { status: 400 }
+    );
+  }
+
   // Check for duplicate name (applies to both source types)
-  const existing = siteModel.findByName(body.name);
+  const existing = siteModel.findByName(normalizedName);
   if (existing) {
     return Response.json(
       { error: "Site with this name already exists" },
@@ -286,7 +330,7 @@ async function handleCreateSite(request: Request): Promise<Response> {
   if (body.source_type === "compose") {
     return handleCreateComposeSite({
       source_type: "compose",
-      name: body.name,
+      name: normalizedName,
       compose_yaml: body.compose_yaml ?? "",
       primary_service: body.primary_service ?? "",
       primary_port: body.primary_port as number,
@@ -299,19 +343,19 @@ async function handleCreateSite(request: Request): Promise<Response> {
   }
 
   // Default to github source
-  if (!body.git_url) {
+  if (!body.git_url || typeof body.git_url !== "string") {
     return Response.json({ error: "git_url is required" }, { status: 400 });
   }
 
   const site = siteModel.create({
-    name: body.name,
+    name: normalizedName,
     git_url: body.git_url,
     type: "auto",
     sleep_enabled: body.sleep_enabled,
     sleep_after_minutes: body.sleep_after_minutes ?? null,
   });
 
-  return Response.json(site, { status: 201 });
+  return Response.json(publicSite(site), { status: 201 });
 }
 
 type ValidationResult =
@@ -381,7 +425,7 @@ function handleCreateComposeSite(body: CreateComposeBody): Response {
     primary_port: body.primary_port,
   });
 
-  return Response.json(site, { status: 201 });
+  return Response.json(publicSite(site), { status: 201 });
 }
 
 /**
@@ -394,6 +438,25 @@ function handleGetSite(siteId: string): Response {
   }
   return Response.json(publicSite(site));
 }
+
+const PATCH_ALLOWED_FIELDS = new Set([
+  "name",
+  "git_url",
+  "branch",
+  "type",
+  "visibility",
+  "env_vars",
+  "persistent_storage",
+  "autodeploy",
+  "custom_domains",
+  "build_sources",
+  "sleep_enabled",
+  "sleep_after_minutes",
+  "compose_yaml",
+  "primary_service",
+  "primary_port",
+  "deploy_group_id",
+]);
 
 /**
  * PATCH /api/sites/:id - Update a site
@@ -409,9 +472,126 @@ async function handleUpdateSite(
     return Response.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
-  if (body.build_sources !== undefined) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  const existing = siteModel.findById(siteId);
+  if (!existing) {
+    return Response.json({ error: "Site not found" }, { status: 404 });
+  }
+
+  // Filter to allowed user-configurable fields so callers cannot overwrite status/port/database_url
+  const updates: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(body)) {
+    if (PATCH_ALLOWED_FIELDS.has(key)) {
+      updates[key] = value;
+    }
+  }
+
+  if (updates.name !== undefined) {
+    if (typeof updates.name !== "string") {
+      return Response.json({ error: "name must be a string" }, { status: 400 });
+    }
+    const normalizedName = updates.name.trim().toLowerCase();
+    if (!isValidSiteName(normalizedName)) {
+      return Response.json(
+        {
+          error:
+            "name must be a valid DNS label (1-63 lowercase letters, digits, or internal hyphens)",
+        },
+        { status: 400 }
+      );
+    }
+    if (normalizedName !== existing.name) {
+      const conflict = siteModel.findByName(normalizedName);
+      if (conflict && conflict.id !== siteId) {
+        return Response.json(
+          { error: "Site with this name already exists" },
+          { status: 409 }
+        );
+      }
+    }
+    updates.name = normalizedName;
+  }
+
+  if (updates.visibility !== undefined) {
+    if (updates.visibility !== "public" && updates.visibility !== "private") {
+      return Response.json(
+        { error: "visibility must be 'public' or 'private'" },
+        { status: 400 }
+      );
+    }
+  }
+
+  if (updates.sleep_after_minutes !== undefined && updates.sleep_after_minutes !== null) {
+    if (
+      typeof updates.sleep_after_minutes !== "number" ||
+      !Number.isInteger(updates.sleep_after_minutes) ||
+      updates.sleep_after_minutes < 1 ||
+      updates.sleep_after_minutes > 1440
+    ) {
+      return Response.json(
+        { error: "sleep_after_minutes must be an integer between 1 and 1440" },
+        { status: 400 }
+      );
+    }
+  }
+
+  if (updates.custom_domains !== undefined) {
+    if (!Array.isArray(updates.custom_domains)) {
+      return Response.json(
+        { error: "custom_domains must be an array of hostnames" },
+        { status: 400 }
+      );
+    }
+    const cleanedDomains: string[] = [];
+    for (const d of updates.custom_domains) {
+      if (typeof d !== "string") {
+        return Response.json(
+          { error: "Each custom domain must be a string" },
+          { status: 400 }
+        );
+      }
+      const trimmed = d.trim().toLowerCase();
+      if (!trimmed) continue;
+      if (typeof isValidHostname === "function" && !isValidHostname(trimmed)) {
+        return Response.json(
+          { error: `Invalid custom domain: ${trimmed}` },
+          { status: 400 }
+        );
+      }
+      cleanedDomains.push(trimmed);
+    }
+    updates.custom_domains = cleanedDomains;
+  }
+
+  if (updates.env_vars !== undefined) {
+    if (typeof updates.env_vars !== "string") {
+      return Response.json(
+        { error: "env_vars must be a JSON object string" },
+        { status: 400 }
+      );
+    }
     try {
-      body.build_sources = validateBuildSources(body.build_sources);
+      const parsed = JSON.parse(updates.env_vars);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return Response.json(
+          { error: "env_vars must be a JSON object" },
+          { status: 400 }
+        );
+      }
+    } catch {
+      return Response.json(
+        { error: "env_vars must be valid JSON" },
+        { status: 400 }
+      );
+    }
+  }
+
+  if (updates.build_sources !== undefined) {
+    try {
+      updates.build_sources = validateBuildSources(updates.build_sources);
     } catch (err) {
       return Response.json(
         { error: err instanceof Error ? err.message : String(err) },
@@ -420,12 +600,49 @@ async function handleUpdateSite(
     }
   }
 
-  const site = siteModel.update(siteId, body);
+  if (
+    updates.compose_yaml !== undefined ||
+    updates.primary_service !== undefined ||
+    updates.primary_port !== undefined
+  ) {
+    const nextYaml =
+      typeof updates.compose_yaml === "string"
+        ? updates.compose_yaml
+        : existing.compose_yaml ?? "";
+    const nextService =
+      typeof updates.primary_service === "string"
+        ? updates.primary_service
+        : existing.primary_service ?? "";
+    const nextPort =
+      typeof updates.primary_port === "number"
+        ? updates.primary_port
+        : (existing.primary_port as number);
+
+    if (nextYaml) {
+      const validation = validateCreateComposeBody({
+        source_type: "compose",
+        name: existing.name,
+        compose_yaml: nextYaml,
+        primary_service: nextService,
+        primary_port: nextPort,
+      });
+      if (!validation.ok) {
+        return Response.json(
+          validation.code
+            ? { error: validation.error, code: validation.code }
+            : { error: validation.error },
+          { status: 400 }
+        );
+      }
+    }
+  }
+
+  const site = siteModel.update(siteId, updates);
   if (!site) {
     return Response.json({ error: "Site not found" }, { status: 404 });
   }
 
-  return Response.json(site);
+  return Response.json(publicSite(site));
 }
 
 /**
@@ -437,6 +654,15 @@ async function handleDeleteSite(siteId: string): Promise<Response> {
     return Response.json({ error: "Site not found" }, { status: 404 });
   }
 
+  // Cancel any in-flight deployments before tearing down containers
+  try {
+    if (typeof cancelActiveSiteDeployments === "function") {
+      cancelActiveSiteDeployments(siteId);
+    }
+  } catch (err) {
+    info(`Failed to cancel active deployments for ${site.name}: ${err}`);
+  }
+
   // Tear down runtime + on-disk artifacts. teardownSite handles container/compose-project cleanup
   // plus the data directory. We always run it, even if status !== running, so leftover containers
   // from a previously stopped site get cleaned up too.
@@ -446,6 +672,22 @@ async function handleDeleteSite(siteId: string): Promise<Response> {
   } catch (err) {
     // Continue with DB deletion even if teardown had partial failures
     info(`Teardown for ${site.name} reported: ${err}`);
+  }
+
+  // Clear primary_site setting if this site was configured as the apex primary site
+  try {
+    if (
+      settingsModel &&
+      typeof settingsModel.get === "function" &&
+      typeof settingsModel.delete === "function"
+    ) {
+      const currentPrimary = settingsModel.get("primary_site");
+      if (currentPrimary === site.id || currentPrimary === site.name) {
+        settingsModel.delete("primary_site");
+      }
+    }
+  } catch (err) {
+    info(`Could not check primary_site setting on delete: ${err}`);
   }
 
   // Delete site from database
@@ -472,7 +714,10 @@ async function handleGetLogs(
   const url = new URL(request.url);
   const type = url.searchParams.get("type") as "build" | "runtime" | null;
   const limitParam = url.searchParams.get("limit");
-  const limit = limitParam ? parseInt(limitParam, 10) : 50;
+  const parsedLimit = limitParam ? parseInt(limitParam, 10) : 50;
+  const limit = Number.isFinite(parsedLimit)
+    ? Math.min(Math.max(1, parsedLimit), 1000)
+    : 50;
 
   // For runtime logs, fetch directly from Docker container
   if (type === "runtime") {
@@ -534,6 +779,41 @@ function handleDeploySite(siteId: string): Response {
 }
 
 /**
+ * POST /api/sites/:id/wake - Wake a sleeping site
+ */
+function handleWakeSite(siteId: string): Response {
+  const site = siteModel.findById(siteId);
+  if (!site) {
+    return Response.json({ error: "Site not found" }, { status: 404 });
+  }
+
+  if (site.status === "running") {
+    return Response.json({
+      message: "Site is already running",
+      site_id: siteId,
+      status: site.status,
+    });
+  }
+
+  if (site.status !== "sleeping") {
+    return Response.json(
+      { error: `Site cannot be woken from status '${site.status}'` },
+      { status: 400 }
+    );
+  }
+
+  wakeSite(siteId).catch((err) => {
+    error(`Wake error for ${site.name}: ${err}`);
+  });
+
+  return Response.json({
+    message: "Wake triggered",
+    site_id: siteId,
+    status: "waking",
+  });
+}
+
+/**
  * POST /api/sites/:id/share - Create a share link
  */
 async function handleCreateShareLink(
@@ -548,8 +828,8 @@ async function handleCreateShareLink(
   let hours = 24;
   try {
     const body = await request.json();
-    if (body.hours && typeof body.hours === "number") {
-      hours = body.hours;
+    if (body && typeof body.hours === "number" && Number.isFinite(body.hours)) {
+      hours = Math.min(Math.max(1, body.hours), 8760);
     }
   } catch {
     // Empty body is fine, use default hours
@@ -612,11 +892,35 @@ async function handleUpdateEnvVars(
     return Response.json({ error: "Site not found" }, { status: 404 });
   }
 
-  let envVars: Record<string, string>;
+  let envVars: Record<string, unknown>;
   try {
     envVars = await request.json();
   } catch {
     return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  if (!envVars || typeof envVars !== "object" || Array.isArray(envVars)) {
+    return Response.json(
+      { error: "Environment variables must be a key-value object" },
+      { status: 400 }
+    );
+  }
+
+  const sanitized: Record<string, string> = {};
+  for (const [k, v] of Object.entries(envVars)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
+      return Response.json(
+        { error: `Invalid environment variable name: ${k}` },
+        { status: 400 }
+      );
+    }
+    if (typeof v !== "string") {
+      return Response.json(
+        { error: `Environment variable ${k} must be a string` },
+        { status: 400 }
+      );
+    }
+    sanitized[k] = v;
   }
 
   // Merge with existing env vars
@@ -627,8 +931,8 @@ async function handleUpdateEnvVars(
     existingEnv = {};
   }
 
-  const mergedEnv = { ...existingEnv, ...envVars };
-  const updatedSite = siteModel.update(siteId, {
+  const mergedEnv = { ...existingEnv, ...sanitized };
+  siteModel.update(siteId, {
     env_vars: JSON.stringify(mergedEnv),
   });
 

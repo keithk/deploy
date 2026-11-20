@@ -3,8 +3,14 @@
 
 import { requireAuth } from "../middleware/auth";
 import { spawn } from "bun";
-import { join } from "path";
-import { readFileSync, writeFileSync, existsSync } from "fs";
+import { dirname, join } from "path";
+import {
+  readFileSync,
+  writeFileSync,
+  renameSync,
+  mkdirSync,
+  existsSync,
+} from "fs";
 
 interface UpdateStatus {
   status: "idle" | "updating" | "success" | "error";
@@ -35,7 +41,10 @@ function readUpdateStatusFile(): UpdateStatus | null {
 
 function writeUpdateStatusFile(status: UpdateStatus): void {
   try {
-    writeFileSync(STATUS_FILE, JSON.stringify(status));
+    mkdirSync(dirname(STATUS_FILE), { recursive: true });
+    const tmpPath = `${STATUS_FILE}.tmp.${process.pid}`;
+    writeFileSync(tmpPath, JSON.stringify(status));
+    renameSync(tmpPath, STATUS_FILE);
   } catch {
     // Non-fatal: the file is a convenience mirror of updateStatus.
   }
@@ -47,8 +56,25 @@ function isUpdateInProgress(status: UpdateStatus): boolean {
   return Date.now() - Date.parse(status.startedAt) < STALE_UPDATE_MS;
 }
 
+async function runCmd(
+  args: string[],
+  cwd: string
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const proc = spawn(args, {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode };
+}
+
 /**
- * Get current git commit info
+ * Get current git commit info (local only — never blocks on network fetch).
  */
 async function getVersionInfo(): Promise<{
   commit: string;
@@ -59,55 +85,25 @@ async function getVersionInfo(): Promise<{
   const cwd = process.cwd();
 
   try {
-    // Get current commit
-    const commitProc = spawn(["git", "rev-parse", "--short", "HEAD"], {
-      cwd,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    await commitProc.exited;
-    const commit = (await new Response(commitProc.stdout).text()).trim();
+    const [commitRes, branchRes, dateRes, remoteRes] = await Promise.all([
+      runCmd(["git", "rev-parse", "--short", "HEAD"], cwd),
+      runCmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd),
+      runCmd(["git", "log", "-1", "--format=%ci"], cwd),
+      runCmd(["git", "rev-parse", "--short", "origin/main"], cwd),
+    ]);
 
-    // Get current branch
-    const branchProc = spawn(["git", "rev-parse", "--abbrev-ref", "HEAD"], {
-      cwd,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    await branchProc.exited;
-    const branch = (await new Response(branchProc.stdout).text()).trim();
+    const commit = commitRes.exitCode === 0 ? commitRes.stdout : "unknown";
+    const branch = branchRes.exitCode === 0 ? branchRes.stdout : "unknown";
+    const date = dateRes.exitCode === 0 ? dateRes.stdout : "unknown";
+    const remote = remoteRes.exitCode === 0 ? remoteRes.stdout : undefined;
 
-    // Get commit date
-    const dateProc = spawn(
-      ["git", "log", "-1", "--format=%ci"],
-      {
-        cwd,
-        stdout: "pipe",
-        stderr: "pipe",
-      }
-    );
-    await dateProc.exited;
-    const date = (await new Response(dateProc.stdout).text()).trim();
-
-    // Check if there are updates available
-    const fetchProc = spawn(["git", "fetch", "--dry-run"], {
-      cwd,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    await fetchProc.exited;
-
-    // Get remote HEAD
-    const remoteProc = spawn(["git", "rev-parse", "--short", "origin/main"], {
-      cwd,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    await remoteProc.exited;
-    const remote = (await new Response(remoteProc.stdout).text()).trim();
-
-    return { commit, branch, date, remote: remote !== commit ? remote : undefined };
-  } catch (error) {
+    return {
+      commit,
+      branch,
+      date,
+      remote: remote && remote !== commit ? remote : undefined,
+    };
+  } catch {
     return { commit: "unknown", branch: "unknown", date: "unknown" };
   }
 }
@@ -125,45 +121,18 @@ async function checkForUpdates(): Promise<{
 
   try {
     // Fetch latest from remote
-    const fetchProc = spawn(["git", "fetch", "origin", "main"], {
-      cwd,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    await fetchProc.exited;
+    await runCmd(["git", "fetch", "origin", "main"], cwd);
 
-    // Get current commit
-    const currentProc = spawn(["git", "rev-parse", "--short", "HEAD"], {
-      cwd,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    await currentProc.exited;
-    const currentCommit = (await new Response(currentProc.stdout).text()).trim();
+    const [currentRes, latestRes, behindRes] = await Promise.all([
+      runCmd(["git", "rev-parse", "--short", "HEAD"], cwd),
+      runCmd(["git", "rev-parse", "--short", "origin/main"], cwd),
+      runCmd(["git", "rev-list", "--count", "HEAD..origin/main"], cwd),
+    ]);
 
-    // Get latest remote commit
-    const latestProc = spawn(["git", "rev-parse", "--short", "origin/main"], {
-      cwd,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    await latestProc.exited;
-    const latestCommit = (await new Response(latestProc.stdout).text()).trim();
-
-    // Count commits behind
-    const behindProc = spawn(
-      ["git", "rev-list", "--count", "HEAD..origin/main"],
-      {
-        cwd,
-        stdout: "pipe",
-        stderr: "pipe",
-      }
-    );
-    await behindProc.exited;
-    const commitsBehind = parseInt(
-      (await new Response(behindProc.stdout).text()).trim(),
-      10
-    );
+    const currentCommit = currentRes.exitCode === 0 ? currentRes.stdout : "unknown";
+    const latestCommit = latestRes.exitCode === 0 ? latestRes.stdout : "unknown";
+    const parsedBehind = parseInt(behindRes.stdout, 10);
+    const commitsBehind = Number.isFinite(parsedBehind) ? parsedBehind : 0;
 
     return {
       updateAvailable: commitsBehind > 0,
@@ -171,7 +140,7 @@ async function checkForUpdates(): Promise<{
       latestCommit,
       commitsBehind,
     };
-  } catch (error) {
+  } catch {
     return {
       updateAvailable: false,
       currentCommit: "unknown",
@@ -224,18 +193,26 @@ async function performRollingUpdate(): Promise<void> {
   // to catch start failures (e.g. the unit name is busy because a deploy is
   // already running). The launcher is a fixed root-owned script so the sudo
   // grant is a bare path with no fragile argument matching.
-  const proc = spawn(["sudo", "/usr/local/sbin/deploy-rolling-launch"], {
-    cwd: DEPLOY_DIR,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  await proc.exited;
+  try {
+    const res = await runCmd(
+      ["sudo", "/usr/local/sbin/deploy-rolling-launch"],
+      DEPLOY_DIR
+    );
 
-  if (proc.exitCode !== 0) {
-    const stderr = (await new Response(proc.stderr).text()).trim();
+    if (res.exitCode !== 0) {
+      const failed: UpdateStatus = {
+        status: "error",
+        message: `Failed to start rolling deploy: ${res.stderr || "unknown error"}`,
+        startedAt,
+        completedAt: new Date().toISOString(),
+      };
+      updateStatus = failed;
+      writeUpdateStatusFile(failed);
+    }
+  } catch (err) {
     const failed: UpdateStatus = {
       status: "error",
-      message: `Failed to start rolling deploy: ${stderr || "unknown error"}`,
+      message: `Failed to start rolling deploy: ${err instanceof Error ? err.message : String(err)}`,
       startedAt,
       completedAt: new Date().toISOString(),
     };
@@ -258,7 +235,7 @@ export async function handleSystemApi(
   const method = request.method;
   const subPath = path.replace("/api/system", "");
 
-  // GET /api/system/version - Get version info (no auth required)
+  // GET /api/system/version - Get version info
   if (method === "GET" && subPath === "/version") {
     const version = await getVersionInfo();
     return Response.json(version);
@@ -294,7 +271,7 @@ export async function handleSystemApi(
     }
 
     // Start update in background
-    performRollingUpdate();
+    performRollingUpdate().catch(() => {});
 
     return Response.json({
       success: true,

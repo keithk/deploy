@@ -1,10 +1,11 @@
 // ABOUTME: Tests for path traversal prevention in static file serving.
 // ABOUTME: Verifies that requests with ".." in the path cannot escape the site directory.
 
-import { describe, test, expect, mock, beforeEach } from "bun:test";
+import { describe, test, expect, beforeEach } from "bun:test";
 import type { SiteConfig } from "@keithk/deploy-core";
 import { join } from "path";
 import { mkdirSync, writeFileSync, existsSync, rmSync } from "fs";
+import { mockModuleScoped } from "./helpers/mock-module";
 
 // Create a temporary site directory for testing
 const TEST_SITE_DIR = join(import.meta.dir, "test-site-static");
@@ -26,7 +27,7 @@ function cleanupTestSite() {
   }
 }
 
-mock.module("@keithk/deploy-core", () => ({
+await mockModuleScoped("@keithk/deploy-core", () => ({
   siteModel: { findByName: () => null },
   info: () => {},
   debug: () => {},
@@ -34,13 +35,21 @@ mock.module("@keithk/deploy-core", () => ({
   warn: () => {},
 }));
 
-mock.module("../src/middleware/auth", () => ({
-  checkSiteAccess: () => true,
-}));
+await mockModuleScoped(
+  "../src/middleware/auth",
+  () => ({
+    checkSiteAccess: () => true,
+  }),
+  import.meta.dir
+);
 
-mock.module("../src/utils/proxy", () => ({
-  proxyRequest: () => new Response("Proxied"),
-}));
+await mockModuleScoped(
+  "../src/utils/proxy",
+  () => ({
+    proxyRequest: () => new Response("Proxied"),
+  }),
+  import.meta.dir
+);
 
 const { setupSubdomainRouting } = await import("../src/routing/subdomainRouter");
 

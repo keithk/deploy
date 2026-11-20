@@ -92,6 +92,17 @@ async function withAdminConnection<T>(fn: (sql: SQL) => Promise<T>): Promise<T> 
  */
 export async function attachDatabase(site: Site): Promise<Site> {
   const name = site.database_name || databaseIdentifier(site.name);
+
+  // Guard against two sites folding to the same Postgres identifier (e.g. my-app vs my_app)
+  const conflicting = siteModel
+    .findAll()
+    .find((other) => other.id !== site.id && other.database_name === name);
+  if (conflicting) {
+    throw new Error(
+      `Database name "${name}" is already owned by site "${conflicting.name}". Rename one of the sites before attaching a database.`
+    );
+  }
+
   const password = randomBytes(24).toString("base64url");
   const ident = quoteIdentifier(name);
 
@@ -139,8 +150,18 @@ export async function detachDatabase(
     const name = site.database_name;
     const ident = quoteIdentifier(name);
     await withAdminConnection(async (sql) => {
+      // Prevent new connections from racing between terminate and DROP DATABASE
+      const roles = await sql`SELECT 1 FROM pg_roles WHERE rolname = ${name}`;
+      if (roles.length > 0) {
+        await sql.unsafe(`ALTER ROLE ${ident} NOLOGIN`);
+      }
       await sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ${name}`;
-      await sql.unsafe(`DROP DATABASE IF EXISTS ${ident}`);
+      try {
+        await sql.unsafe(`DROP DATABASE IF EXISTS ${ident} WITH (FORCE)`);
+      } catch {
+        // Fallback for Postgres < 13 without WITH (FORCE)
+        await sql.unsafe(`DROP DATABASE IF EXISTS ${ident}`);
+      }
       await sql.unsafe(`DROP ROLE IF EXISTS ${ident}`);
     });
     info(`Dropped database and role ${name} for site ${site.name}`);

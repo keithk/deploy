@@ -60,8 +60,9 @@ async function handleGetMetrics(
 
     // `limit` — positive integer, capped at MAX_LIMIT
     const limitParam = url.searchParams.get("limit");
-    const limit = limitParam
-      ? Math.min(Math.max(1, parseInt(limitParam, 10)), MAX_LIMIT)
+    const parsedLimit = limitParam ? parseInt(limitParam, 10) : MAX_LIMIT;
+    const limit = Number.isFinite(parsedLimit)
+      ? Math.min(Math.max(1, parsedLimit), MAX_LIMIT)
       : MAX_LIMIT;
 
     const samples = containerMetricModel.findBySite(siteId, since, limit);

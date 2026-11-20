@@ -57,6 +57,7 @@ export class DeployApiClient {
 
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
+      Authorization: `Bearer ${this.sessionToken}`,
     };
 
     const requestInit: RequestInit = {
@@ -64,16 +65,12 @@ export class DeployApiClient {
       headers,
     };
 
-    // Add session token as query param (more reliable than cookie for MCP context)
-    const urlObj = new URL(url);
-    urlObj.searchParams.set("token", this.sessionToken);
-
     if (body) {
       requestInit.body = JSON.stringify(body);
     }
 
     try {
-      const response = await fetch(urlObj.toString(), requestInit);
+      const response = await fetch(url, requestInit);
 
       if (!response.ok) {
         let errorMessage = `HTTP ${response.status}`;

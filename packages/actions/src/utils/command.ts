@@ -61,7 +61,8 @@ let serverExecuteCommand: (
 // This will be set by the server when it initializes the actions package
 let serverBuildSite: (
   site: any,
-  context: any
+  context: any,
+  options?: { force?: boolean }
 ) => Promise<{ success: boolean; message: string }>;
 
 /**
@@ -84,7 +85,8 @@ export function setServerExecuteCommand(
 export function setServerBuildSite(
   fn: (
     site: any,
-    context: any
+    context: any,
+    options?: { force?: boolean }
   ) => Promise<{ success: boolean; message: string }>
 ): void {
   serverBuildSite = fn;
@@ -161,31 +163,12 @@ async function executeCommandFallback(
       stderr: "pipe"
     });
 
-    // Collect stdout and stderr
-    let stdout = "";
-    let stderr = "";
-
-    if (proc.stdout) {
-      const reader = proc.stdout.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const text = new TextDecoder().decode(value);
-        stdout += text;
-      }
-    }
-
-    if (proc.stderr) {
-      const reader = proc.stderr.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const text = new TextDecoder().decode(value);
-        stderr += text;
-      }
-    }
-
-    const exitCode = await proc.exited;
+    // Drain stdout and stderr concurrently with process exit to prevent pipe deadlocks
+    const [stdout, stderr, exitCode] = await Promise.all([
+      proc.stdout ? new Response(proc.stdout).text() : Promise.resolve(""),
+      proc.stderr ? new Response(proc.stderr).text() : Promise.resolve(""),
+      proc.exited
+    ]);
 
     if (exitCode === 0) {
       return {
@@ -213,18 +196,20 @@ async function executeCommandFallback(
  * Build a site
  * @param site The site configuration
  * @param context The action context
+ * @param options Build options (e.g. force rebuild)
  * @returns Result of the build operation
  */
 export async function buildSite(
   site: any,
-  context: any
+  context: any,
+  options?: { force?: boolean }
 ): Promise<{ success: boolean; message: string }> {
   if (!serverBuildSite) {
     // Fallback implementation for CLI usage
     return await buildSiteFallback(site, context);
   }
 
-  return serverBuildSite(site, context);
+  return serverBuildSite(site, context, options);
 }
 
 /**

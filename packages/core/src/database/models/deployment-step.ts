@@ -6,10 +6,8 @@ import { Database } from "../database";
 import type { DeploymentStep, DeploymentStepName } from "../schema";
 
 export class DeploymentStepModel {
-  private db: Database;
-
-  constructor() {
-    this.db = Database.getInstance();
+  private get db(): Database {
+    return Database.getInstance();
   }
 
   /**

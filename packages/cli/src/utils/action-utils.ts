@@ -38,7 +38,9 @@ export async function initializeActionRegistry(
 
   // Discover and register site-specific actions
   const actions = await discoverActions(rootDir, sites);
-  actions.forEach((action) => actionRegistry.register(action));
+  for (const action of actions) {
+    actionRegistry.register(action);
+  }
 }
 
 /**

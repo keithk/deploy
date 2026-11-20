@@ -33,16 +33,16 @@ export function registerBuildCommand(program: Command): void {
 
           if (result.builtSites.length > 0) {
             console.log(chalk.green("\n✅ Successfully built sites:"));
-            result.builtSites.forEach((site) => 
-              console.log(chalk.dim(`  • ${site}`))
-            );
+            for (const site of result.builtSites) {
+              console.log(chalk.dim(`  • ${site}`));
+            }
           }
 
           if (result.failedSites.length > 0) {
             console.log(chalk.red("\n❌ Failed to build sites:"));
-            result.failedSites.forEach((site) => 
-              console.log(chalk.dim(`  • ${site}`))
-            );
+            for (const site of result.failedSites) {
+              console.log(chalk.dim(`  • ${site}`));
+            }
             process.exit(1);
           }
 

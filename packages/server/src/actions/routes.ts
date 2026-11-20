@@ -203,14 +203,11 @@ export class RouteManager {
    * @returns Array of registered routes
    */
   getAllRoutes(): { method: string; path: string; actionId: string }[] {
-    return Array.from(this.routes.entries()).map(([key, { action, route }]) => {
-      const [method, path] = key.split(":");
-      return {
-        method,
-        path,
-        actionId: action.id
-      };
-    });
+    return Array.from(this.routes.values()).map(({ action, route }) => ({
+      method: route.method,
+      path: route.path,
+      actionId: action.id
+    }));
   }
 }
 

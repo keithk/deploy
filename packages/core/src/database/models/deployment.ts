@@ -31,10 +31,8 @@ export interface UpdateDeploymentData {
  * Deployment model for managing deployment records in the database
  */
 export class DeploymentModel {
-  private db: Database;
-
-  constructor() {
-    this.db = Database.getInstance();
+  private get db(): Database {
+    return Database.getInstance();
   }
 
   /**
@@ -204,49 +202,59 @@ export class DeploymentModel {
   }
 
   /**
-   * Mark every in-progress deployment as failed.
+   * Mark every in-progress deployment (and any still-running deployment_steps) as failed.
    * Called once on server boot: any deployment in a non-terminal status when
    * a fresh process starts up was abandoned by the previous process and will
    * never finalize on its own.
    */
   public markStaleAsFailed(errorMessage: string): number {
-    const stmt = this.db.prepare(
-      `UPDATE deployments
-       SET status = 'failed',
-           completed_at = ?,
-           error_message = ?
-       WHERE status NOT IN ('completed', 'failed', 'rolled_back')`
-    );
-    const result = stmt.run(new Date().toISOString(), errorMessage);
-    return Number(result.changes ?? 0);
+    const now = new Date().toISOString();
+    const runTx = this.db.getConnection().transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE deployment_steps
+           SET status = 'failed',
+               completed_at = ?,
+               error_message = ?
+           WHERE status = 'running'
+             AND deployment_id IN (
+               SELECT id FROM deployments
+               WHERE status NOT IN ('completed', 'failed', 'rolled_back')
+             )`
+        )
+        .run(now, errorMessage);
+
+      const stmt = this.db.prepare(
+        `UPDATE deployments
+         SET status = 'failed',
+             completed_at = ?,
+             error_message = ?
+         WHERE status NOT IN ('completed', 'failed', 'rolled_back')`
+      );
+      const result = stmt.run(now, errorMessage);
+      return Number(result.changes ?? 0);
+    });
+    return runTx();
   }
 
   /**
-   * Delete old deployments for a site (keep last N)
+   * Delete old deployments for a site (keep last N).
+   * Single atomic DELETE avoids deleting concurrent new deployments.
    */
   public pruneOld(siteId: string, keepCount: number = 50): number {
-    const keepIds = this.db.query<{ id: string }>(
-      `SELECT id FROM deployments WHERE site_id = ? ORDER BY started_at DESC LIMIT ?`,
-      [siteId, keepCount]
-    );
-
-    if (keepIds.length === 0) {
-      return 0;
-    }
-
-    const ids = keepIds.map((d) => d.id);
-    const placeholders = ids.map(() => "?").join(",");
-    const result = this.db.query<{ count: number }>(
-      `SELECT COUNT(*) as count FROM deployments WHERE site_id = ? AND id NOT IN (${placeholders})`,
-      [siteId, ...ids]
-    );
-
-    const stmt = this.db.prepare(
-      `DELETE FROM deployments WHERE site_id = ? AND id NOT IN (${placeholders})`
-    );
-    stmt.run(siteId, ...ids);
-
-    return result[0]?.count ?? 0;
+    const keep = Math.max(0, Math.floor(keepCount));
+    const stmt = this.db.prepare(`
+      DELETE FROM deployments
+      WHERE site_id = ?
+        AND id NOT IN (
+          SELECT id FROM deployments
+          WHERE site_id = ?
+          ORDER BY started_at DESC, rowid DESC
+          LIMIT ?
+        )
+    `);
+    const result = stmt.run(siteId, siteId, keep);
+    return Number(result.changes ?? 0);
   }
 }
 

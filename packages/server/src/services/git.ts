@@ -2,9 +2,19 @@
 // ABOUTME: Uses Bun's shell for executing git commands in the sites directory.
 
 import { $ } from "bun";
-import { existsSync } from "fs";
+import { existsSync, readdirSync, rmSync } from "fs";
 import { join } from "path";
-import { info, debug, error, settingsModel } from "@keithk/deploy-core";
+import { info, debug, error } from "@keithk/deploy-core";
+import { getGitHubToken } from "../utils/github-token";
+
+/**
+ * Validate git branch names and URLs against option injection (leading `-`) and control chars.
+ */
+function assertSafeGitArg(value: string, label: string): void {
+  if (!value || value.startsWith("-") || /[\0\r\n]/.test(value)) {
+    throw new Error(`Invalid git ${label}: ${value}`);
+  }
+}
 
 /**
  * Supply GitHub credentials per command, including after an HTTP redirect.
@@ -30,7 +40,7 @@ export function getGitAuth(gitUrl: string) {
   parsed.username = "";
   parsed.password = "";
   const url = parsed.href;
-  const token = settingsModel.get("github_token");
+  const token = getGitHubToken();
   if (!token) return { url, env };
 
   // Append to inherited command-scoped config rather than discarding it.
@@ -49,7 +59,7 @@ export function getGitAuth(gitUrl: string) {
 /** Scrub current tokens and legacy credential URLs before logging Git failures. */
 export function gitErrorMessage(err: unknown): string {
   let message = err instanceof $.ShellError ? err.stderr.toString().trim() : String(err);
-  const token = settingsModel.get("github_token");
+  const token = getGitHubToken();
   if (token) message = message.split(token).join("[REDACTED]");
   return message.replace(/(https?:\/\/)[^/\s@]+@/g, "$1[REDACTED]@");
 }
@@ -80,19 +90,32 @@ export async function cloneSite(
   name: string,
   branch: string = "main"
 ): Promise<string> {
+  assertSafeGitArg(gitUrl, "URL");
+  assertSafeGitArg(branch, "branch");
+
   const sitePath = getSitePath(name);
 
-  if (existsSync(sitePath)) {
+  if (existsSync(join(sitePath, ".git"))) {
     info(`Site ${name} already exists, pulling latest changes`);
     await pullSite(name, branch, gitUrl);
     return sitePath;
+  }
+
+  // Clean up an empty leftover directory from a previously aborted clone
+  if (existsSync(sitePath)) {
+    const entries = readdirSync(sitePath);
+    if (entries.length === 0) {
+      rmSync(sitePath, { recursive: true, force: true });
+    } else {
+      throw new Error(`Site directory ${sitePath} exists and is not a git repository`);
+    }
   }
 
   const { url, env } = getGitAuth(gitUrl);
   info(`Cloning ${url} (branch: ${branch}) to ${sitePath}`);
 
   try {
-    await $`git clone --branch ${branch} --single-branch ${url} ${sitePath}`.env(env).quiet();
+    await $`git clone --branch ${branch} --single-branch -- ${url} ${sitePath}`.env(env).quiet();
     debug(`Successfully cloned ${url} to ${sitePath}`);
     return sitePath;
   } catch (err) {
@@ -114,6 +137,11 @@ export async function pullSite(
   branch: string = "main",
   gitUrl?: string
 ): Promise<void> {
+  assertSafeGitArg(branch, "branch");
+  if (gitUrl !== undefined) {
+    assertSafeGitArg(gitUrl, "URL");
+  }
+
   const sitePath = getSitePath(name);
 
   if (!existsSync(sitePath)) {
@@ -124,11 +152,13 @@ export async function pullSite(
 
   try {
     const origin = gitUrl ?? (await $`git -C ${sitePath} config --get remote.origin.url`.text()).trim();
+    assertSafeGitArg(origin, "origin URL");
     const { url, env } = getGitAuth(origin);
-    await $`git -C ${sitePath} remote set-url origin ${url}`.quiet();
-    // Fetch and reset to handle force pushes
-    await $`git -C ${sitePath} fetch origin ${branch}`.env(env).quiet();
-    await $`git -C ${sitePath} reset --hard origin/${branch}`.quiet();
+    await $`git -C ${sitePath} remote set-url origin -- ${url}`.quiet();
+    // Explicit refspec ensures switching branches works even after --single-branch clone
+    const refspec = `+refs/heads/${branch}:refs/remotes/origin/${branch}`;
+    await $`git -C ${sitePath} fetch origin -- ${refspec}`.env(env).quiet();
+    await $`git -C ${sitePath} reset --hard ${`refs/remotes/origin/${branch}`}`.quiet();
     debug(`Successfully pulled latest changes for ${name}`);
   } catch (err) {
     const message = gitErrorMessage(err);

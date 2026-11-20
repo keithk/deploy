@@ -3,8 +3,9 @@
 
 import { Database as SQLiteDatabase, type Statement, type SQLQueryBindings } from "bun:sqlite";
 import { join } from "path";
-import { existsSync, mkdirSync, readdirSync } from "fs";
-import { debug, error, info, warn } from "../utils/logging";
+import { existsSync, mkdirSync } from "fs";
+import { debug, error, info } from "../utils/logging";
+import { MIGRATIONS } from "./migrations";
 
 /**
  * Base Database class for managing SQLite connections
@@ -18,11 +19,7 @@ export class Database {
     // Set up data directory
     this.dataDir = options.dataDir || join(process.cwd(), "data");
     if (!existsSync(this.dataDir)) {
-      try {
-        mkdirSync(this.dataDir, { recursive: true });
-      } catch (err) {
-        error(`Failed to create data directory: ${err}`);
-      }
+      mkdirSync(this.dataDir, { recursive: true });
     }
 
     this.connect();
@@ -39,22 +36,16 @@ export class Database {
   }
 
   /**
-   * Connect to the SQLite database
+   * Connect to the SQLite database. Fails fast instead of silently falling back
+   * to an ephemeral :memory: DB that would wipe sites and re-open setup.
    */
   private connect(): void {
+    const dbPath = join(this.dataDir, "dialup-deploy.db");
     try {
-      const dbPath = join(this.dataDir, "dialup-deploy.db");
       this.db = new SQLiteDatabase(dbPath);
     } catch (err) {
-      error(`Failed to connect to database: ${err}`);
-
-      // Fallback to in-memory database
-      try {
-        this.db = new SQLiteDatabase(":memory:");
-        warn("Using in-memory database as fallback");
-      } catch (fallbackErr) {
-        error(`Failed to initialize in-memory database: ${fallbackErr}`);
-      }
+      error(`Failed to connect to database at ${dbPath}: ${err}`);
+      throw err;
     }
 
     this.applyConnectionPragmas();
@@ -64,7 +55,8 @@ export class Database {
    * WAL lets readers and writers proceed without blocking each other; busy_timeout
    * makes concurrent writers wait for the lock instead of failing immediately
    * (which is what produced "database is locked" errors when the metrics poller
-   * collided with deploy/log writes).
+   * collided with deploy/log writes). foreign_keys = ON ensures ON DELETE CASCADE
+   * and referential integrity fire on every restart, not just after migrations.
    */
   private applyConnectionPragmas(): void {
     if (!this.db) return;
@@ -72,6 +64,7 @@ export class Database {
       this.db.run("PRAGMA journal_mode = WAL");
       this.db.run("PRAGMA busy_timeout = 5000");
       this.db.run("PRAGMA synchronous = NORMAL");
+      this.db.run("PRAGMA foreign_keys = ON");
     } catch (err) {
       error(`Failed to apply connection pragmas: ${err}`);
     }
@@ -132,7 +125,9 @@ export class Database {
   }
 
   /**
-   * Run all pending migrations from the migrations folder
+   * Run all pending migrations from the static migrations registry.
+   * Each migration runs atomically inside a transaction so partial failures
+   * never leave a half-migrated schema.
    */
   public async runMigrations(): Promise<void> {
     // Create migrations tracking table if it doesn't exist
@@ -147,41 +142,43 @@ export class Database {
     const applied = this.query<{ name: string }>(`SELECT name FROM _migrations`);
     const appliedNames = new Set(applied.map(m => m.name));
 
-    // Find migration files
-    const migrationsDir = join(import.meta.dir, "migrations");
-    if (!existsSync(migrationsDir)) {
-      debug("No migrations directory found");
-      return;
-    }
-
-    const files = readdirSync(migrationsDir)
-      .filter(f => (f.endsWith(".ts") || f.endsWith(".js")) && !f.endsWith(".d.ts") && !f.endsWith(".map") && !f.includes(".test."))
-      .sort();
-
-    for (const file of files) {
-      const migrationName = file.replace(/\.(ts|js)$/, "");
-
-      if (appliedNames.has(migrationName)) {
-        debug(`Migration ${migrationName} already applied`);
+    for (const migration of MIGRATIONS) {
+      if (appliedNames.has(migration.name)) {
+        debug(`Migration ${migration.name} already applied`);
         continue;
       }
 
       try {
-        info(`Running migration: ${migrationName}`);
-        const migration = await import(join(migrationsDir, file));
+        info(`Running migration: ${migration.name}`);
 
-        if (typeof migration.up !== "function") {
-          throw new Error(`Migration ${migrationName} does not export an 'up' function`);
+        // SQLite ignores PRAGMA foreign_keys changes inside a transaction,
+        // so toggle it outside the transaction for table-rebuild migrations.
+        if (migration.disableForeignKeys) {
+          this.db.run("PRAGMA foreign_keys = OFF");
         }
 
-        migration.up(this);
+        const applyInTx = this.db.transaction(() => {
+          migration.up(this);
+          this.run(`INSERT INTO _migrations (name) VALUES (?)`, [migration.name]);
+        });
+        applyInTx();
 
-        // Record the migration as applied
-        this.run(`INSERT INTO _migrations (name) VALUES (?)`, [migrationName]);
-        info(`Migration ${migrationName} applied successfully`);
+        if (migration.disableForeignKeys) {
+          this.db.run("PRAGMA foreign_keys = ON");
+          const violations = this.query(`PRAGMA foreign_key_check`);
+          if (violations.length > 0) {
+            throw new Error(
+              `Foreign key integrity check failed after migration ${migration.name}`
+            );
+          }
+        }
+
+        info(`Migration ${migration.name} applied successfully`);
       } catch (err) {
-        error(`Failed to run migration ${migrationName}: ${err}`);
+        error(`Failed to run migration ${migration.name}: ${err}`);
         throw err;
+      } finally {
+        this.db.run("PRAGMA foreign_keys = ON");
       }
     }
   }

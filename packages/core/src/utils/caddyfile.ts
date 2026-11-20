@@ -5,6 +5,33 @@
 import { discoverSites } from "./siteDiscovery";
 import type { SiteConfig } from "../types";
 
+const HOSTNAME_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+
+/**
+ * Validate that a domain or hostname contains no Caddyfile syntax characters.
+ */
+export function isValidHostname(hostname: string): boolean {
+  const trimmed = hostname.trim();
+  return trimmed.length > 0 && trimmed.length <= 253 && HOSTNAME_RE.test(trimmed);
+}
+
+function assertValidDomain(domain: string): string {
+  const trimmed = domain.trim();
+  if (!isValidHostname(trimmed)) {
+    throw new Error(`Invalid domain for Caddyfile: ${JSON.stringify(domain)}`);
+  }
+  return trimmed;
+}
+
+function assertValidEmail(email: string): string {
+  const trimmed = email.trim();
+  if (!trimmed || /[\s{}#"'\r\n]/.test(trimmed) || !trimmed.includes("@")) {
+    throw new Error(`Invalid email for Caddyfile: ${JSON.stringify(email)}`);
+  }
+  return trimmed;
+}
+
 /**
  * Generate a simple Caddyfile with wildcard routing.
  * All subdomain routing is handled by the deploy server internally.
@@ -14,7 +41,9 @@ import type { SiteConfig } from "../types";
  * @returns The generated Caddyfile content
  */
 export function generateSimpleCaddyfile(domain: string, port = 3000): string {
-  const email = process.env.EMAIL || `admin@${domain}`;
+  const safeDomain = assertValidDomain(domain);
+  const safePort = Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 3000;
+  const email = assertValidEmail(process.env.EMAIL || `admin@${safeDomain}`);
   const enableOnDemandTls = process.env.ENABLE_ON_DEMAND_TLS === "true";
 
   return `{
@@ -32,7 +61,7 @@ export function generateSimpleCaddyfile(domain: string, port = 3000): string {
   ${
     enableOnDemandTls
       ? `on_demand_tls {
-    ask http://localhost:${port}/api/validate-domain
+    ask http://localhost:${safePort}/api/validate-domain
   }`
       : ""
   }
@@ -44,7 +73,7 @@ export function generateSimpleCaddyfile(domain: string, port = 3000): string {
 }
 
 # Root domain - routes to deploy server
-${domain} {
+${safeDomain} {
   encode {
     gzip 6
     zstd
@@ -58,7 +87,11 @@ ${domain} {
     Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
   }
 
-  reverse_proxy localhost:${port} {
+  reverse_proxy localhost:${safePort} {
+    header_up Host {host}
+    header_up X-Real-IP {remote_host}
+    header_up X-Forwarded-For {remote_host}
+    header_up X-Forwarded-Proto {scheme}
     health_uri /health
     health_interval 30s
     health_timeout 5s
@@ -67,7 +100,7 @@ ${domain} {
 }
 
 # Wildcard subdomain - all subdomains route to deploy server
-*.${domain} {
+*.${safeDomain} {
   ${enableOnDemandTls ? `tls {
     on_demand
   }
@@ -85,10 +118,10 @@ ${domain} {
     Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
   }
 
-  reverse_proxy localhost:${port} {
+  reverse_proxy localhost:${safePort} {
     header_up Host {host}
-    header_up X-Real-IP {remote}
-    header_up X-Forwarded-For {remote}
+    header_up X-Real-IP {remote_host}
+    header_up X-Forwarded-For {remote_host}
     header_up X-Forwarded-Proto {scheme}
     health_uri /health
     health_interval 30s
@@ -118,10 +151,10 @@ https:// {
     Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
   }
 
-  reverse_proxy localhost:${port} {
+  reverse_proxy localhost:${safePort} {
     header_up Host {host}
-    header_up X-Real-IP {remote}
-    header_up X-Forwarded-For {remote}
+    header_up X-Real-IP {remote_host}
+    header_up X-Forwarded-For {remote_host}
     header_up X-Forwarded-Proto {scheme}
     health_uri /health
     health_interval 30s

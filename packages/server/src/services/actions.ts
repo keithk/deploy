@@ -2,6 +2,7 @@
 // ABOUTME: Scans .deploy/actions/ directory and extracts action metadata.
 
 import { join } from "path";
+import { pathToFileURL } from "url";
 import { existsSync, readdirSync } from "fs";
 import { debug, info, error } from "@keithk/deploy-core";
 
@@ -42,8 +43,9 @@ export async function discoverSiteActions(
       const filePath = join(actionsDir, file);
 
       try {
-        // Import the file to get action metadata
-        const module = await import(filePath);
+        // Cache-bust dynamic import so redeploys pick up updated action definitions
+        const moduleUrl = `${pathToFileURL(filePath).href}?t=${Date.now()}`;
+        const module = await import(moduleUrl);
 
         if (
           module.default &&
@@ -51,15 +53,16 @@ export async function discoverSiteActions(
           module.default.id
         ) {
           const actionDef = module.default;
+          const namespacedId = `${siteId}:${actionDef.id}`;
 
           actions.push({
-            id: actionDef.id,
+            id: namespacedId,
             name: actionDef.name || actionDef.id,
             type: actionDef.type || "custom",
             entryPath: filePath
           });
 
-          debug(`Discovered action: ${actionDef.id} from ${file}`);
+          debug(`Discovered action: ${namespacedId} from ${file}`);
         }
       } catch (err) {
         // Log but don't fail - action might have import errors

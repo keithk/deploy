@@ -132,6 +132,8 @@ export class ProcessManager {
   private maxRestarts = 3; // Maximum number of restarts within restart window
   private restartWindow = 60000; // 1 minute window for restart counting
   private restartHistory: Map<string, number[]> = new Map(); // Track restart timestamps
+  private stoppingProcesses: Set<string> = new Set();
+  private monitoringResources = false;
   private isShuttingDown = false;
   private resourceCheckInterval = 5000; // 5 seconds
   private maxResourceHistory = 60; // Keep 5 minutes of data (60 * 5s)
@@ -427,14 +429,16 @@ export class ProcessManager {
         // Remove from processes map if it's the current process
         const currentProcess = this.processes.get(processId);
         if (currentProcess && currentProcess.process.pid === process.pid) {
+          const capturedPolicy = currentProcess.restartPolicy;
+          const intentionalStop = this.stoppingProcesses.has(processId);
           this.cleanupProcess(processId);
 
           // Update status in database
           this.updateProcessStatus(processId, "stopped");
 
-          // Attempt to restart if exit was unexpected and we're not shutting down
-          if (code !== 0 && !this.isShuttingDown) {
-            this.attemptRestart(site, actualPort, script, cwd, type, env);
+          // Attempt to restart only if exit was unexpected and not an intentional stop/shutdown
+          if (code !== 0 && !this.isShuttingDown && !intentionalStop) {
+            this.attemptRestart(site, actualPort, script, cwd, type, env, capturedPolicy);
           }
         }
       }).catch((err) => {
@@ -486,7 +490,8 @@ export class ProcessManager {
     script: string,
     cwd: string,
     type: string,
-    env: Record<string, string>
+    env: Record<string, string>,
+    capturedPolicy?: ProcessInfo["restartPolicy"]
   ): Promise<void> {
     if (this.isShuttingDown) {
       debug(`Skipping restart for ${site}:${port} - shutting down`);
@@ -495,20 +500,19 @@ export class ProcessManager {
 
     const processId = this.generateProcessId(site, port);
     const processInfo = this.processes.get(processId);
-    
-    // Check if restart policy is enabled
-    if (processInfo && !processInfo.restartPolicy.enabled) {
-      info(`Restart disabled for process ${processId}`);
-      this.updateProcessStatus(processId, "failed");
-      return;
-    }
-    
-    const restartPolicy = processInfo?.restartPolicy || {
+    const restartPolicy = capturedPolicy || processInfo?.restartPolicy || {
       maxRestarts: this.maxRestarts,
       restartWindow: this.restartWindow,
       backoffMultiplier: 2,
       enabled: true
     };
+    
+    // Check if restart policy is enabled
+    if (!restartPolicy.enabled) {
+      info(`Restart disabled for process ${processId}`);
+      this.updateProcessStatus(processId, "failed");
+      return;
+    }
     
     const now = Date.now();
 
@@ -549,8 +553,8 @@ export class ProcessManager {
 
     // Wait and restart with enhanced validation
     setTimeout(async () => {
-      if (this.isShuttingDown) {
-        debug(`Cancelling restart for ${processId} - shutting down`);
+      if (this.isShuttingDown || this.stoppingProcesses.has(processId)) {
+        debug(`Cancelling restart for ${processId} - shutting down or stopping`);
         return;
       }
 
@@ -603,6 +607,7 @@ export class ProcessManager {
       return false;
     }
 
+    this.stoppingProcesses.add(siteId);
     try {
       info(`Stopping process ${siteId} gracefully...`);
       
@@ -636,6 +641,8 @@ export class ProcessManager {
       error(`Failed to stop process ${siteId}: ${err}`);
       this.cleanupProcess(siteId);
       return false;
+    } finally {
+      this.stoppingProcesses.delete(siteId);
     }
   }
 
@@ -860,36 +867,41 @@ export class ProcessManager {
    * Monitor resources for all processes
    */
   private async monitorAllResources(): Promise<void> {
-    if (this.isShuttingDown) {
+    if (this.isShuttingDown || this.monitoringResources) {
       return;
     }
 
-    for (const [id, info] of this.processes.entries()) {
-      if (!info.process.pid) {
-        continue;
-      }
-
-      try {
-        const resources = await this.getProcessResources(info.process.pid);
-        
-        if (resources) {
-          // Update current resources
-          info.resources.current = resources;
-          
-          // Add to history
-          info.resources.history.push(resources);
-          
-          // Trim history to max length
-          if (info.resources.history.length > info.resources.maxHistory) {
-            info.resources.history = info.resources.history.slice(-info.resources.maxHistory);
-          }
-          
-          // Check resource limits
-          await this.checkResourceLimits(id, info, resources);
+    this.monitoringResources = true;
+    try {
+      for (const [id, info] of this.processes.entries()) {
+        if (!info.process.pid) {
+          continue;
         }
-      } catch (err) {
-        debug(`Error monitoring resources for process ${id}: ${err}`);
+
+        try {
+          const resources = await this.getProcessResources(info.process.pid);
+          
+          if (resources) {
+            // Update current resources
+            info.resources.current = resources;
+            
+            // Add to history
+            info.resources.history.push(resources);
+            
+            // Trim history to max length
+            if (info.resources.history.length > info.resources.maxHistory) {
+              info.resources.history = info.resources.history.slice(-info.resources.maxHistory);
+            }
+            
+            // Check resource limits
+            await this.checkResourceLimits(id, info, resources);
+          }
+        } catch (err) {
+          debug(`Error monitoring resources for process ${id}: ${err}`);
+        }
       }
+    } finally {
+      this.monitoringResources = false;
     }
   }
 
@@ -1384,16 +1396,3 @@ function detectPackageManager(dir: string): string {
 }
 
 export const processManager = new ProcessManager();
-
-// Handle graceful shutdown on process signals
-process.on('SIGTERM', async () => {
-  info('Received SIGTERM, shutting down process manager...');
-  await processManager.shutdownAll();
-  process.exit(0);
-});
-
-process.on('SIGINT', async () => {
-  info('Received SIGINT, shutting down process manager...');
-  await processManager.shutdownAll();
-  process.exit(0);
-});

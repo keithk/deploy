@@ -36,22 +36,32 @@ export class ActionScheduler {
     // Stop any existing job for this action
     this.stopScheduledAction(action.id);
 
-    // Create a new Cron job
-    const cronJob = new Cron(schedule, async () => {
-      await this.executeAction(action.id, context);
-    });
-
-    if (!cronJob.nextRun()) {
+    // Create a new Cron job safely so a malformed expression cannot crash startup
+    let cronJob: Cron;
+    try {
+      cronJob = new Cron(schedule, async () => {
+        await this.executeAction(action.id, context);
+      });
+    } catch (err) {
       console.warn(
-        `Invalid schedule expression: ${schedule} for action ${action.id}`
+        `Invalid schedule expression '${schedule}' for action ${action.id}: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      return;
+    }
+
+    const nextRun = cronJob.nextRun();
+    if (!nextRun) {
+      cronJob.stop();
+      console.warn(
+        `Invalid schedule expression: ${schedule} for action ${action.id} (no upcoming runs)`
       );
       return;
     }
 
     console.log(
-      `Scheduled action ${
-        action.id
-      } with cron '${schedule}', next run at ${cronJob.nextRun()}`
+      `Scheduled action ${action.id} with cron '${schedule}', next run at ${nextRun}`
     );
 
     this.scheduledJobs.set(action.id, {
@@ -60,7 +70,7 @@ export class ActionScheduler {
       schedule,
       context,
       cronJob,
-      nextRun: cronJob.nextRun() || null
+      nextRun
     });
   }
 

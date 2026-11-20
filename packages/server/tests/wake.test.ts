@@ -2,6 +2,7 @@
 // ABOUTME: a successful wake, a slow health check, and an unrecoverable failure.
 
 import { describe, test, expect, beforeEach, mock } from "bun:test";
+import { mockModuleScoped } from "./helpers/mock-module";
 
 const sleepingSite = {
   id: "site-1",
@@ -16,29 +17,39 @@ let healthy = true;
 let startFails = false;
 
 const updateStatusMock = mock(() => {});
+const updateLastRequestMock = mock(() => {});
 
-mock.module("@keithk/deploy-core", () => ({
+await mockModuleScoped("@keithk/deploy-core", () => ({
   info: mock(() => {}),
   error: mock(() => {}),
   siteModel: {
     findById: mock(() => currentSite),
     updateStatus: updateStatusMock,
+    updateLastRequest: updateLastRequestMock,
   },
 }));
 
-mock.module("../src/services/container", () => ({
-  waitForContainerHealth: mock(async () => healthy),
-}));
+await mockModuleScoped(
+  "../src/services/container",
+  () => ({
+    waitForContainerHealth: mock(async () => healthy),
+  }),
+  import.meta.dir
+);
 
 const startSiteContainerMock = mock(async () => {
   if (startFails) throw new Error("No such container");
 });
 const stopSiteContainerMock = mock(async () => {});
 
-mock.module("../src/services/site-ops", () => ({
-  startSiteContainer: startSiteContainerMock,
-  stopSiteContainer: stopSiteContainerMock,
-}));
+await mockModuleScoped(
+  "../src/services/site-ops",
+  () => ({
+    startSiteContainer: startSiteContainerMock,
+    stopSiteContainer: stopSiteContainerMock,
+  }),
+  import.meta.dir
+);
 
 const { wakeSite } = await import("../src/services/wake");
 
@@ -47,6 +58,7 @@ beforeEach(() => {
   healthy = true;
   startFails = false;
   updateStatusMock.mockClear();
+  updateLastRequestMock.mockClear();
   stopSiteContainerMock.mockClear();
 });
 
@@ -54,6 +66,7 @@ describe("wakeSite", () => {
   test("marks the site running once the container is healthy", async () => {
     await wakeSite("site-1");
 
+    expect(updateLastRequestMock).toHaveBeenCalledWith("site-1");
     expect(updateStatusMock).toHaveBeenCalledWith("site-1", "running", "container-1", 8003);
     expect(stopSiteContainerMock).not.toHaveBeenCalled();
   });

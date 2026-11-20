@@ -2,6 +2,7 @@
 // ABOUTME: Validates login, logout, setup, and check flows with password auth.
 
 import { describe, test, expect, beforeEach, mock } from "bun:test";
+import { mockModuleScoped } from "./helpers/mock-module";
 
 const mockSession = {
   token: "new-session-token",
@@ -13,7 +14,7 @@ const mockSession = {
 let storedPasswordHash: string | null = null;
 let storedSessions: Map<string, typeof mockSession> = new Map();
 
-mock.module("@keithk/deploy-core", () => {
+await mockModuleScoped("@keithk/deploy-core", () => {
   return {
     sessionModel: {
       create: mock(() => {
@@ -42,11 +43,12 @@ mock.module("@keithk/deploy-core", () => {
   };
 });
 
-const { handleAuthApi } = await import("../src/api/auth");
+const { handleAuthApi, resetLoginRateLimit } = await import("../src/api/auth");
 
 beforeEach(() => {
   storedPasswordHash = null;
   storedSessions = new Map();
+  resetLoginRateLimit();
 });
 
 describe("POST /api/auth/setup", () => {

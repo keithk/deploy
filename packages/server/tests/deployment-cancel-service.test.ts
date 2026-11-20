@@ -1,38 +1,40 @@
 // ABOUTME: Tests cancellation of abandoned deployment records in the deploy service.
 // ABOUTME: Verifies history, active steps, and site state are finalized together.
 
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Database } from "../../core/src/database/database";
+import { Database, deploymentModel, deploymentStepModel, sessionModel, siteModel } from "@keithk/deploy-core";
+import { cancelDeployment } from "../src/services/deploy";
+import { handleDeploymentsApi } from "../src/api/deployments";
 
 const TEST_DATA_DIR = join(tmpdir(), `deploy-cancel-test-${process.pid}`);
 
-if (existsSync(TEST_DATA_DIR)) {
-  rmSync(TEST_DATA_DIR, { recursive: true });
-}
-mkdirSync(TEST_DATA_DIR, { recursive: true });
+let db: Database;
+let sessionToken = "";
 
-(Database as unknown as { instance?: Database }).instance = undefined;
-const db = Database.getInstance({ dataDir: TEST_DATA_DIR });
-await db.runMigrations();
+beforeAll(async () => {
+  if (existsSync(TEST_DATA_DIR)) {
+    rmSync(TEST_DATA_DIR, { recursive: true });
+  }
+  mkdirSync(TEST_DATA_DIR, { recursive: true });
 
-const { deploymentModel, deploymentStepModel, sessionModel, siteModel } =
-  await import("@keithk/deploy-core");
-const { cancelDeployment } = await import("../src/services/deploy");
-const { handleDeploymentsApi } = await import("../src/api/deployments");
-const session = sessionModel.create();
+  (Database as unknown as { instance?: Database }).instance = undefined;
+  db = Database.getInstance({ dataDir: TEST_DATA_DIR });
+  await db.runMigrations();
+  sessionToken = sessionModel.create().token;
+});
 
 function cancelRequest(id: string, authenticated = true): Request {
   return new Request(`http://localhost/api/deployments/${id}/cancel`, {
     method: "POST",
-    headers: authenticated ? { cookie: `session=${session.token}` } : {},
+    headers: authenticated ? { cookie: `session=${sessionToken}` } : {},
   });
 }
 
 afterAll(() => {
-  db.close();
+  db?.close();
   (Database as unknown as { instance?: Database }).instance = undefined;
   rmSync(TEST_DATA_DIR, { recursive: true, force: true });
 });

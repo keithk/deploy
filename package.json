@@ -24,8 +24,9 @@
     "build:admin": "bun run --cwd packages/admin build",
     "build:mcp": "bun run --cwd packages/mcp build",
     "clear:dist": "rm -rf packages/*/dist && rm -f tsconfig.tsbuildinfo && rm -f packages/*/tsconfig.tsbuildinfo",
-    "typecheck": "tsc --build --dry",
+    "typecheck": "tsc --noEmit -p packages/core/tsconfig.json && tsc --noEmit -p packages/actions/tsconfig.json && tsc --noEmit -p packages/server/tsconfig.json && tsc --noEmit -p packages/cli/tsconfig.json && tsc --noEmit -p packages/mcp/tsconfig.json && tsc --noEmit -p packages/admin/tsconfig.json",
     "typecheck:watch": "tsc --build --watch",
+    "test": "bun test packages/core/src packages/server/src packages/server/tests packages/cli/tests",
     "setup": "bun run build:all && ROOT_DIR=$(pwd)/sites bun packages/cli/dist/index.js setup",
     "lint": "biome check .",
     "lint:fix": "biome check --fix ."

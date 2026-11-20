@@ -9,7 +9,7 @@ interface Site {
   id: string;
   name: string;
   subdomain?: string;
-  status: "running" | "stopped" | "building" | "error" | "sleeping";
+  status: "running" | "stopped" | "building" | "error" | "sleeping" | "waking";
   visibility?: "public" | "private";
   gitUrl?: string;
   git_url?: string;
@@ -52,6 +52,8 @@ class DeploySiteDetail extends HTMLElement {
   private loading: boolean = true;
   private activeTab: "deploys" | "build" | "runtime" | "environment" | "settings" | "metrics" = "deploys";
   private logs: LogEntry[] = [];
+  private loadingLogs: boolean = false;
+  private lastLogsSignature: string = "";
   private userEnvVars: EnvVar[] = [];
   private systemEnvVars: EnvVar[] = [];
   private autoRefresh: boolean = true;
@@ -61,10 +63,13 @@ class DeploySiteDetail extends HTMLElement {
     return ["site-id"];
   }
 
-  attributeChangedCallback(name: string, _oldValue: string, newValue: string) {
-    if (name === "site-id" && newValue) {
+  attributeChangedCallback(name: string, oldValue: string, newValue: string) {
+    if (name === "site-id" && newValue && newValue !== oldValue) {
       this.siteId = newValue;
-      this.loadSite();
+      // Avoid double-fetching before initial connectedCallback runs
+      if (this.isConnected) {
+        this.loadSite();
+      }
     }
   }
 
@@ -83,15 +88,16 @@ class DeploySiteDetail extends HTMLElement {
       this.activeTab = tab;
     }
 
-    this.siteId = this.getAttribute("site-id") || "";
+    this.siteId = this.getAttribute("site-id") || this.siteId;
     if (this.siteId) {
       this.loadSite();
     }
   }
 
   disconnectedCallback() {
-    if (this.refreshInterval) {
+    if (this.refreshInterval !== null) {
       clearInterval(this.refreshInterval);
+      this.refreshInterval = null;
     }
   }
 
@@ -267,10 +273,11 @@ class DeploySiteDetail extends HTMLElement {
 
   async loadTabData() {
     if (this.activeTab === "build" || this.activeTab === "runtime") {
+      this.lastLogsSignature = "";
       await this.loadLogs();
       if (this.autoRefresh && this.refreshInterval === null) {
         this.refreshInterval = window.setInterval(
-          () => this.loadLogs().then(() => this.render()),
+          () => void this.pollLogs(),
           3000
         );
       }
@@ -288,17 +295,59 @@ class DeploySiteDetail extends HTMLElement {
     }
   }
 
-  async loadLogs() {
+  private async pollLogs() {
+    if (!this.isConnected) return;
+    if (this.activeTab !== "build" && this.activeTab !== "runtime") return;
+    const changed = await this.loadLogs();
+    if (changed && this.isConnected) {
+      this.renderLogsOnly();
+    }
+  }
+
+  async loadLogs(): Promise<boolean> {
+    if (this.loadingLogs) return false;
+    this.loadingLogs = true;
     try {
       const type = this.activeTab === "runtime" ? "runtime" : "build";
       const response = await fetch(
         `/api/sites/${this.siteId}/logs?type=${type}&limit=100`
       );
       if (response.ok) {
-        this.logs = await response.json();
+        const nextLogs: LogEntry[] = await response.json();
+        const sig = `${type}:${nextLogs.length}:${nextLogs[0]?.id ?? ""}:${nextLogs[nextLogs.length - 1]?.id ?? ""}:${nextLogs[nextLogs.length - 1]?.content ?? ""}`;
+        const changed = sig !== this.lastLogsSignature;
+        this.logs = nextLogs;
+        this.lastLogsSignature = sig;
+        return changed;
       }
     } catch (error) {
       console.error("Failed to load logs:", error);
+    } finally {
+      this.loadingLogs = false;
+    }
+    return false;
+  }
+
+  private renderLogsOnly() {
+    const container = this.querySelector<HTMLElement>(".logs-container");
+    if (!container) return;
+
+    // Avoid disrupting active text selection inside the log viewer
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed && container.contains(selection.anchorNode)) {
+      return;
+    }
+
+    const wasAtBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight < 24;
+    const prevScrollTop = container.scrollTop;
+
+    container.innerHTML = this.renderLogEntries();
+
+    if (wasAtBottom) {
+      container.scrollTop = container.scrollHeight;
+    } else {
+      container.scrollTop = prevScrollTop;
     }
   }
 
@@ -334,12 +383,12 @@ class DeploySiteDetail extends HTMLElement {
   toggleAutoRefresh() {
     this.autoRefresh = !this.autoRefresh;
 
-    if (this.autoRefresh) {
+    if (this.autoRefresh && this.refreshInterval === null) {
       this.refreshInterval = window.setInterval(
-        () => this.loadLogs().then(() => this.render()),
+        () => void this.pollLogs(),
         3000
       );
-    } else if (this.refreshInterval) {
+    } else if (!this.autoRefresh && this.refreshInterval !== null) {
       clearInterval(this.refreshInterval);
       this.refreshInterval = null;
     }
@@ -613,17 +662,17 @@ class DeploySiteDetail extends HTMLElement {
 
   async handleWakeNow() {
     try {
-      const response = await fetch(`/api/sites/${this.siteId}/deploy`, {
+      const response = await fetch(`/api/sites/${this.siteId}/wake`, {
         method: "POST",
         credentials: "include",
       });
 
       if (response.ok) {
-        showToast("Waking site...", 'success');
+        showToast("Site is awake", 'success');
         await this.loadSite();
       } else {
         const error = await response.json();
-        showToast(`Failed to wake site: ${error.message || "Unknown error"}`, 'error');
+        showToast(`Failed to wake site: ${error.error || error.message || "Unknown error"}`, 'error');
       }
     } catch (error) {
       console.error("Wake failed:", error);
@@ -767,9 +816,11 @@ class DeploySiteDetail extends HTMLElement {
     }
 
     const domain = this.getDomain();
-    const siteUrl = `https://${
-      this.site.subdomain || this.site.name
-    }.${domain}`;
+    const subdomain = this.site.subdomain || this.site.name;
+    const siteUrl = `https://${subdomain}.${domain}`;
+    const safeName = this.escapeHtml(this.site.name);
+    const safeHost = this.escapeHtml(`${subdomain}.${domain}`);
+    const safeSiteUrl = this.escapeHtml(siteUrl);
     const siteState = this.site.status === "running"
       ? "LIVE"
       : this.site.status === "sleeping"
@@ -783,17 +834,17 @@ class DeploySiteDetail extends HTMLElement {
       <div class="site-detail-header">
         <div class="site-detail-info">
           <span class="site-detail-prefix">┌ SITE:</span>
-          <h1 class="site-detail-title">${this.site.name}</h1>
+          <h1 class="site-detail-title">${safeName}</h1>
           <span class="site-detail-state status-${this.site.status}">● ${siteState}</span>
           <div class="site-detail-meta">
-            <a href="${siteUrl}" target="_blank">${this.site.subdomain || this.site.name}.${domain}</a>
+            <a href="${safeSiteUrl}" target="_blank">${safeHost}</a>
             <span>· PORT ${this.site.port ?? "--"}</span>
             <span>· ${deploymentMode}</span>
           </div>
         </div>
         <div class="site-detail-actions">
           <button class="btn btn-primary" id="redeploy-btn">REDEPLOY</button>
-          <a href="${siteUrl}" target="_blank" class="btn">OPEN</a>
+          <a href="${safeSiteUrl}" target="_blank" class="btn">OPEN</a>
         </div>
       </div>
 
@@ -957,6 +1008,36 @@ class DeploySiteDetail extends HTMLElement {
     return `<deploy-site-deploys site-id="${this.siteId}"></deploy-site-deploys>`;
   }
 
+  private renderLogEntries(): string {
+    return `
+      ${
+        this.logs.length === 0
+          ? '<p class="text-muted">No logs available</p>'
+          : ""
+      }
+      ${this.logs
+        .map((log) => {
+          const isError =
+            log.content.toLowerCase().includes("error") ||
+            log.content.includes("[ERROR]");
+          const isSuccess =
+            log.content.toLowerCase().includes("complete") ||
+            log.content.toLowerCase().includes("success");
+          const lineClass = isError ? "error" : isSuccess ? "success" : "";
+          const time = new Date(log.timestamp).toLocaleTimeString();
+
+          return `
+          <div class="log-line ${lineClass}">
+            <span class="log-time">[${this.escapeHtml(time)}]</span>
+            <span class="log-content">${this.escapeHtml(log.content)}</span>
+          </div>
+        `;
+        })
+        .join("")}
+      <div class="terminal-log-prompt" aria-hidden="true"><span>&gt;</span><i class="terminal-cursor"></i></div>
+    `;
+  }
+
   renderLogsTab(): string {
     const title = this.activeTab === "runtime" ? "RUNTIME STREAM" : "BUILD STREAM";
 
@@ -969,31 +1050,7 @@ class DeploySiteDetail extends HTMLElement {
         <span class="logs-title">──</span>
       </div>
       <div class="logs-container">
-        ${
-          this.logs.length === 0
-            ? '<p class="text-muted">No logs available</p>'
-            : ""
-        }
-        ${this.logs
-          .map((log) => {
-            const isError =
-              log.content.toLowerCase().includes("error") ||
-              log.content.includes("[ERROR]");
-            const isSuccess =
-              log.content.toLowerCase().includes("complete") ||
-              log.content.toLowerCase().includes("success");
-            const lineClass = isError ? "error" : isSuccess ? "success" : "";
-            const time = new Date(log.timestamp).toLocaleTimeString();
-
-            return `
-            <div class="log-line ${lineClass}">
-              <span class="log-time">[${time}]</span>
-              <span class="log-content">${this.escapeHtml(log.content)}</span>
-            </div>
-          `;
-          })
-          .join("")}
-        <div class="terminal-log-prompt" aria-hidden="true"><span>&gt;</span><i class="terminal-cursor"></i></div>
+        ${this.renderLogEntries()}
       </div>
     `;
   }
@@ -1064,12 +1121,13 @@ class DeploySiteDetail extends HTMLElement {
 
   renderDatabaseSection(): string {
     const name = this.site?.database_name;
+    const safeDbName = name ? this.escapeHtml(name) : "";
     const attached = this.site?.database_attached;
 
     if (attached && name) {
       return `
         <p class="text-muted mb-4">
-          <code>${name}</code> is attached. <code>DATABASE_URL</code> is injected on every deploy and listed under Environment.
+          <code>${safeDbName}</code> is attached. <code>DATABASE_URL</code> is injected on every deploy and listed under Environment.
         </p>
         <div class="domain-input-row">
           <button id="rotate-db-btn" class="btn">Rotate password</button>
@@ -1082,7 +1140,7 @@ class DeploySiteDetail extends HTMLElement {
     if (name) {
       return `
         <p class="text-muted mb-4">
-          <code>${name}</code> exists but is detached. Attach to inject <code>DATABASE_URL</code> again, or drop it to delete the data.
+          <code>${safeDbName}</code> exists but is detached. Attach to inject <code>DATABASE_URL</code> again, or drop it to delete the data.
         </p>
         <div class="domain-input-row">
           <button id="attach-db-btn" class="btn btn-primary">Attach</button>

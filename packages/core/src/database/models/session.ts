@@ -9,10 +9,8 @@ import type { Session } from "../schema";
  * Session model for managing dashboard authentication sessions
  */
 export class SessionModel {
-  private db: Database;
-
-  constructor() {
-    this.db = Database.getInstance();
+  private get db(): Database {
+    return Database.getInstance();
   }
 
   /**

@@ -395,7 +395,9 @@ export function registerProcessesCommand(program: Command): void {
               try {
                 const content = readFileSync(stdoutLog, 'utf8');
                 const logLines = content.split('\n').slice(-lines).filter(line => line.trim());
-                logLines.forEach(line => console.log(line));
+                for (const line of logLines) {
+                  console.log(line);
+                }
               } catch (err) {
                 console.error(chalk.red(`Failed to read stdout log: ${err}`));
               }
@@ -411,7 +413,9 @@ export function registerProcessesCommand(program: Command): void {
               const content = readFileSync(stderrLog, 'utf8');
               const logLines = content.split('\n').slice(-lines).filter(line => line.trim());
               if (logLines.length > 0) {
-                logLines.forEach(line => console.log(chalk.red(line)));
+                for (const line of logLines) {
+                  console.log(chalk.red(line));
+                }
               } else {
                 console.log(chalk.dim("No errors logged"));
               }

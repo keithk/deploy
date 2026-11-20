@@ -32,12 +32,17 @@ export async function stopSiteContainer(site: Site): Promise<void> {
     await stopCompose(site.name);
     return;
   }
-  try {
-    await $`docker stop deploy-${site.name}`.quiet();
+  const result = await $`docker stop deploy-${site.name}`.nothrow().quiet();
+  if (result.exitCode === 0) {
     debug(`stopSiteContainer: stopped deploy-${site.name}`);
-  } catch (err) {
-    debug(`stopSiteContainer: docker stop deploy-${site.name} failed (may be down): ${err}`);
+    return;
   }
+  const stderr = result.stderr.toString().trim();
+  if (/no such container|is not running/i.test(stderr)) {
+    debug(`stopSiteContainer: deploy-${site.name} already stopped or missing: ${stderr}`);
+    return;
+  }
+  throw new Error(`docker stop deploy-${site.name} failed (exit ${result.exitCode}): ${stderr}`);
 }
 
 /**

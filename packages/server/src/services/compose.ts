@@ -8,7 +8,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { info, debug, error } from "@keithk/deploy-core";
 import type { Site } from "@keithk/deploy-core";
 import { assertSafeCompose } from "../api/compose";
-import { getSiteDataPath } from "./container";
+import { ensureDataDirectory, getSiteDataPath } from "./container";
 
 const SITES_BASE_PATH = process.env.ROOT_DIR || "/var/deploy/sites";
 
@@ -19,6 +19,45 @@ const COMPOSE_FILENAME = "docker-compose.yml";
  * service receives, so other services can opt in with `env_file: [deploy.env]`.
  */
 export const DEPLOY_ENV_FILENAME = "deploy.env";
+
+/**
+ * Minimal environment passed to `docker compose` invocations so host secrets
+ * (such as DEPLOY_ENCRYPTION_KEY, GITHUB_TOKEN, ADMIN_PASSWORD) are never
+ * exposed to `${VAR}` interpolation inside user-supplied compose YAML.
+ */
+function getSanitizedComposeEnv(): Record<string, string> {
+  const allowedKeys = [
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+  ];
+  const env: Record<string, string> = {};
+  for (const key of allowedKeys) {
+    const val = process.env[key];
+    if (val !== undefined) {
+      env[key] = val;
+    }
+  }
+  return env;
+}
+
+/**
+ * Escape `$` as `$$` so docker compose passes literal dollar signs (e.g. bcrypt
+ * hashes or secrets) into container env vars instead of interpolating them.
+ */
+function escapeComposeDollars(vars: Record<string, string>): Record<string, string> {
+  const escaped: Record<string, string> = {};
+  for (const [k, v] of Object.entries(vars)) {
+    escaped[k] = v.replace(/\$/g, "$$$$");
+  }
+  return escaped;
+}
 
 /**
  * The compose project name for a site. Used as `docker compose -p <name>`.
@@ -155,10 +194,10 @@ export function prepareDeployCompose(
   const primary = services[primaryService];
   primary.ports = [`127.0.0.1:${allocatedPort}:${primaryPort}`];
 
-  // 3. Primary service: merge env vars (ours win).
+  // 3. Primary service: merge env vars (ours win; escape `$` so compose doesn't interpolate).
   const merged = {
     ...normalizeEnvironment(primary.environment),
-    ...platformEnvVars(envVars, persistentStorage),
+    ...escapeComposeDollars(platformEnvVars(envVars, persistentStorage)),
   };
   primary.environment = merged;
 
@@ -197,6 +236,10 @@ export function writeComposeProject(site: Site, options: WriteOptions): void {
     info(`Created compose project dir: ${dir}`);
   }
 
+  if (options.persistentStorage) {
+    ensureDataDirectory(site.name);
+  }
+
   const composeYaml = prepareDeployCompose(site.compose_yaml, {
     primaryService: site.primary_service,
     primaryPort: site.primary_port,
@@ -206,7 +249,7 @@ export function writeComposeProject(site: Site, options: WriteOptions): void {
     siteName: site.name,
   });
 
-  writeFileSync(join(dir, COMPOSE_FILENAME), composeYaml);
+  writeFileSync(join(dir, COMPOSE_FILENAME), composeYaml, { mode: 0o600 });
   writeFileSync(
     join(dir, DEPLOY_ENV_FILENAME),
     renderEnvFile(platformEnvVars(options.envVars, options.persistentStorage)),
@@ -230,14 +273,16 @@ export async function pullCompose(siteName: string): Promise<void> {
   const project = composeProjectName(siteName);
   const args = composeFilesArgs(siteName);
   info(`Pulling images for compose project ${project}`);
-  await $`docker compose -p ${project} ${args} pull`.quiet();
+  await $`docker compose -p ${project} ${args} pull`.env(getSanitizedComposeEnv()).quiet();
 }
 
 export async function upCompose(siteName: string): Promise<void> {
   const project = composeProjectName(siteName);
   const args = composeFilesArgs(siteName);
   info(`Bringing up compose project ${project}`);
-  await $`docker compose -p ${project} ${args} up -d --remove-orphans`.quiet();
+  await $`docker compose -p ${project} ${args} up -d --remove-orphans`
+    .env(getSanitizedComposeEnv())
+    .quiet();
 }
 
 /**
@@ -247,10 +292,17 @@ export async function stopCompose(siteName: string): Promise<void> {
   const project = composeProjectName(siteName);
   const args = composeFilesArgs(siteName);
   info(`Stopping compose project ${project}`);
-  try {
-    await $`docker compose -p ${project} ${args} stop`.quiet();
-  } catch (err) {
-    debug(`docker compose stop for ${project} failed (may already be stopped): ${err}`);
+  const result = await $`docker compose -p ${project} ${args} stop`
+    .env(getSanitizedComposeEnv())
+    .nothrow()
+    .quiet();
+  if (result.exitCode !== 0) {
+    const stderr = result.stderr.toString().trim();
+    if (/no such|not running|no containers/i.test(stderr)) {
+      debug(`docker compose stop for ${project} already stopped: ${stderr}`);
+      return;
+    }
+    throw new Error(`docker compose stop failed for ${project}: ${stderr}`);
   }
 }
 
@@ -261,7 +313,7 @@ export async function startCompose(siteName: string): Promise<void> {
   const project = composeProjectName(siteName);
   const args = composeFilesArgs(siteName);
   info(`Starting compose project ${project}`);
-  await $`docker compose -p ${project} ${args} start`.quiet();
+  await $`docker compose -p ${project} ${args} start`.env(getSanitizedComposeEnv()).quiet();
 }
 
 /**
@@ -281,9 +333,13 @@ export async function downCompose(
   info(`Bringing down compose project ${project}${removeVolumes ? " (with volumes)" : ""}`);
   try {
     if (removeVolumes) {
-      await $`docker compose -p ${project} ${args} down -v --remove-orphans`.quiet();
+      await $`docker compose -p ${project} ${args} down -v --remove-orphans`
+        .env(getSanitizedComposeEnv())
+        .quiet();
     } else {
-      await $`docker compose -p ${project} ${args} down --remove-orphans`.quiet();
+      await $`docker compose -p ${project} ${args} down --remove-orphans`
+        .env(getSanitizedComposeEnv())
+        .quiet();
     }
   } catch (err) {
     error(`docker compose down failed for ${project}: ${err}`);
@@ -301,7 +357,9 @@ export async function getPrimaryContainerId(
   const project = composeProjectName(siteName);
   const args = composeFilesArgs(siteName);
   try {
-    const out = await $`docker compose -p ${project} ${args} ps -q ${primaryService}`.text();
+    const out = await $`docker compose -p ${project} ${args} ps -q ${primaryService}`
+      .env(getSanitizedComposeEnv())
+      .text();
     const id = out.trim();
     return id.length > 0 ? id : null;
   } catch {
@@ -337,7 +395,9 @@ export async function getComposeLogs(
   const project = composeProjectName(siteName);
   const args = composeFilesArgs(siteName);
   try {
-    return await $`docker compose -p ${project} ${args} logs --tail ${lines} 2>&1`.text();
+    return await $`docker compose -p ${project} ${args} logs --tail ${lines} 2>&1`
+      .env(getSanitizedComposeEnv())
+      .text();
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     error(`Failed to get compose logs for ${project}: ${message}`);

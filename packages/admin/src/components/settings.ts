@@ -53,10 +53,18 @@ class DeploySettings extends HTMLElement {
   private updateInfo: UpdateInfo | null = null;
   private updateStatus: UpdateStatus = { status: "idle" };
   private checkingUpdates = false;
+  private pollTimer: number | null = null;
 
   connectedCallback() {
     this.render();
     this.loadData();
+  }
+
+  disconnectedCallback() {
+    if (this.pollTimer !== null) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
   }
 
   async loadData() {
@@ -80,7 +88,9 @@ class DeploySettings extends HTMLElement {
       console.error("Failed to load data:", error);
     } finally {
       this.loading = false;
-      this.render();
+      if (this.isConnected) {
+        this.render();
+      }
     }
   }
 
@@ -99,7 +109,9 @@ class DeploySettings extends HTMLElement {
       console.error("Failed to check for updates:", error);
     } finally {
       this.checkingUpdates = false;
-      this.render();
+      if (this.isConnected) {
+        this.render();
+      }
     }
   }
 
@@ -125,7 +137,7 @@ class DeploySettings extends HTMLElement {
         this.pollUpdateStatus();
       } else {
         const error = await response.json();
-        showToast(`Failed to start update: ${error.error || "Unknown error"}`, 'error');
+        showToast(`Failed to start update: ${error.error || error.message || "Unknown error"}`, 'error');
       }
     } catch (error) {
       console.error("Failed to trigger update:", error);
@@ -134,20 +146,31 @@ class DeploySettings extends HTMLElement {
   }
 
   async pollUpdateStatus() {
+    if (this.pollTimer !== null) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+
     const poll = async () => {
+      this.pollTimer = null;
+      if (!this.isConnected) return;
+
       try {
         const response = await fetch("/api/system/update-status", {
           credentials: "include",
         });
+        if (!this.isConnected) return;
+
         if (response.ok) {
           this.updateStatus = await response.json();
           this.render();
 
           if (this.updateStatus.status === "updating") {
-            setTimeout(poll, 2000);
+            this.pollTimer = window.setTimeout(poll, 2000);
           } else if (this.updateStatus.status === "success") {
             // Reload version info after successful update
             const versionRes = await fetch("/api/system/version");
+            if (!this.isConnected) return;
             if (versionRes.ok) {
               this.version = await versionRes.json();
             }
@@ -156,8 +179,10 @@ class DeploySettings extends HTMLElement {
           }
         }
       } catch (error) {
-        // Server might be restarting, keep polling
-        setTimeout(poll, 3000);
+        // Server might be restarting, keep polling while mounted
+        if (this.isConnected) {
+          this.pollTimer = window.setTimeout(poll, 3000);
+        }
       }
     };
 

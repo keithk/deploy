@@ -2,7 +2,7 @@
 // ABOUTME: Runs between clone and build so licensed or private material never lives in the site's own repo.
 
 import { $ } from "bun";
-import { cp, mkdir, rm, stat } from "fs/promises";
+import { cp, mkdir, realpath, rm, stat } from "fs/promises";
 import { dirname, isAbsolute, join, normalize, relative, resolve } from "path";
 import type { BuildSource } from "@keithk/deploy-core";
 import { info } from "@keithk/deploy-core";
@@ -34,18 +34,27 @@ export function validateBuildSource(value: unknown, index = 0): BuildSource {
   }
 
   const trimmedSource = source.trim();
+  const trimmedBranch = typeof branch === "string" ? branch.trim() : undefined;
   if (type === "path" && !isAbsolute(trimmedSource)) {
     throw new Error(`${label} path source must be absolute: ${trimmedSource}`);
   }
-  if (type === "git" && !trimmedSource.includes("://") && !trimmedSource.startsWith("git@")) {
-    throw new Error(`${label} git source must be a git URL: ${trimmedSource}`);
+  if (type === "git") {
+    if (!trimmedSource.includes("://") && !trimmedSource.startsWith("git@")) {
+      throw new Error(`${label} git source must be a git URL: ${trimmedSource}`);
+    }
+    if (trimmedSource.startsWith("-")) {
+      throw new Error(`${label} git source may not start with '-'`);
+    }
+    if (trimmedBranch && trimmedBranch.startsWith("-")) {
+      throw new Error(`${label} branch may not start with '-'`);
+    }
   }
 
   return {
     type,
     source: trimmedSource,
     dest: assertSafeDest(dest.trim(), label),
-    ...(type === "git" && typeof branch === "string" ? { branch: branch.trim() } : {}),
+    ...(type === "git" && trimmedBranch ? { branch: trimmedBranch } : {}),
   };
 }
 
@@ -107,6 +116,34 @@ export function resolveDest(sitePath: string, dest: string): string {
 }
 
 /**
+ * Confirm that no symlink in the site checkout redirects target outside the checkout root.
+ */
+async function assertNoSymlinkEscape(sitePath: string, target: string, dest: string): Promise<void> {
+  await mkdir(sitePath, { recursive: true });
+  const realRoot = await realpath(sitePath);
+
+  // Walk up from dirname(target) until we reach an existing directory, then verify its realpath
+  let cursor = dirname(target);
+  while (true) {
+    try {
+      const realCursor = await realpath(cursor);
+      const rel = relative(realRoot, realCursor);
+      if (rel.startsWith("..") || isAbsolute(rel)) {
+        throw new Error(`build source dest resolves outside the site checkout via symlink: ${dest}`);
+      }
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw err;
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  }
+}
+
+/**
  * Copy every build source into the site checkout, replacing whatever a previous
  * deploy left behind. Git sources are cloned shallow and stripped of their .git
  * directory — the build only needs the files, and this keeps the context small.
@@ -118,6 +155,7 @@ export async function applyBuildSources(
 ): Promise<void> {
   for (const source of sources) {
     const target = resolveDest(sitePath, source.dest);
+    await assertNoSymlinkEscape(sitePath, target, source.dest);
 
     await rm(target, { recursive: true, force: true });
     await mkdir(dirname(target), { recursive: true });
@@ -136,12 +174,15 @@ async function cloneBuildSource(
   log: (message: string) => void
 ): Promise<void> {
   const branch = source.branch || "main";
+  if (branch.startsWith("-") || source.source.startsWith("-")) {
+    throw new Error(`Invalid git build source arguments for ${source.dest}`);
+  }
   const { url, env } = getGitAuth(source.source);
 
   log(`Adding ${url} (${branch}) to build context at ${source.dest}`);
 
   try {
-    await $`git clone --depth 1 --branch ${branch} --single-branch ${url} ${target}`.env(env).quiet();
+    await $`git clone --depth 1 --branch ${branch} --single-branch -- ${url} ${target}`.env(env).quiet();
   } catch (err) {
     throw new Error(
       `Build source clone failed for ${url}: ${gitErrorMessage(err)}`
