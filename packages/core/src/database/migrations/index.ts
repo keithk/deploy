@@ -18,6 +18,7 @@ import * as m013 from "./013-build-sources";
 import * as m014 from "./014-deploy-groups";
 import * as m015 from "./015-site-databases";
 import * as m016 from "./016-performance-indexes";
+import * as m017 from "./017-api-tokens";
 
 export interface MigrationEntry {
   name: string;
@@ -43,4 +44,5 @@ export const MIGRATIONS: readonly MigrationEntry[] = [
   { name: "014-deploy-groups", up: m014.up },
   { name: "015-site-databases", up: m015.up },
   { name: "016-performance-indexes", up: m016.up },
+  { name: "017-api-tokens", up: m017.up },
 ];

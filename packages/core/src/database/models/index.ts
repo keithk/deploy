@@ -6,6 +6,9 @@ export {
   sessionModel
 } from "./session";
 
+export { ApiTokenModel, apiTokenModel, API_TOKEN_PREFIX } from "./api-token";
+export type { ApiTokenInfo } from "./api-token";
+
 export {
   ShareLinkModel,
   shareLinkModel

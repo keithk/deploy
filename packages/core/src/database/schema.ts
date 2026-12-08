@@ -113,6 +113,17 @@ export interface Session {
 }
 
 /**
+ * Represents a long-lived API token. Only the token's hash is stored.
+ */
+export interface ApiToken {
+  id: string;
+  name: string;
+  token_hash: string;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+/**
  * Represents a key-value setting
  */
 export interface Settings {
