@@ -45,7 +45,7 @@ The server connects via stdio and waits for MCP client requests.
 ## For End Users
 
 See `/docs/MCP_INTEGRATION.md` for:
-- How to create a session token
+- How to create an API token
 - How to register with Claude Code
 - Complete tool reference and examples
 - Troubleshooting
@@ -53,7 +53,7 @@ See `/docs/MCP_INTEGRATION.md` for:
 ## Implementation Notes
 
 - **API Calls:** All communication with the Deploy server goes through the existing `/api/sites/*` HTTP endpoints
-- **Authentication:** Single long-lived session token, injected as a query parameter in all API calls
+- **Authentication:** An API token from the admin panel (Settings → API Tokens), sent as an `Authorization: Bearer` header on all API calls
 - **Site Resolution:** Site names are resolved to IDs by querying all sites and filtering by name (names are unique)
 - **Error Handling:** API errors are caught and returned as tool errors with descriptive messages
 - **No Reimplementation:** The MCP server is a thin wrapper; site management logic lives in the core API
@@ -62,10 +62,7 @@ See `/docs/MCP_INTEGRATION.md` for:
 
 The server can be tested locally by:
 
-1. Creating a session token:
-   ```bash
-   bun scripts/create-session-token.ts
-   ```
+1. Creating an API token in the admin panel under Settings → API Tokens
 
 2. Running the server:
    ```bash

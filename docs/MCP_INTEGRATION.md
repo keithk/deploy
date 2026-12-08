@@ -4,35 +4,15 @@ The Dial Up Deploy MCP (Model Context Protocol) server enables you to manage you
 
 ## Quick Start
 
-### 1. Create a Session Token
+### 1. Create an API Token
 
-The MCP server authenticates to the admin API using a long-lived session token. Create one:
+The MCP server authenticates to the admin API with an API token. Create one in the admin panel:
 
-```bash
-# SSH into your deploy server
-ssh your-server
+1. Open **Settings** in the admin panel (e.g. `https://admin.keith.is`) and find **API Tokens**.
+2. Name the token after what will use it (e.g. "Claude MCP on laptop") and choose **Create token**.
+3. Copy the token. It starts with `dpl_` and is shown only once; the server stores a hash of it.
 
-# Open a Node/Bun REPL and create a session token
-bun
-
-# Once in the REPL:
-import { sessionModel } from '/path/to/deploy/packages/core/src/database/models/session.ts'
-const token = sessionModel.create()
-console.log(token.token)
-```
-
-You'll get a token like: `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...`
-
-Store this securely. It doesn't expire (no TTL), but you can rotate it anytime by deleting the old token and creating a new one.
-
-**Alternative (simpler for testing):** If you have direct access to the database, you can query it:
-
-```bash
-# On the deploy server
-sqlite3 ~/.deploy/deploy.db "SELECT token FROM sessions LIMIT 1;"
-```
-
-Or create one via an existing authenticated session to the dashboard (e.g., by visiting admin.keith.is while logged in, opening DevTools, and grabbing the `session` cookie).
+API tokens don't expire. To rotate one, create a replacement, update your config, then **Revoke** the old one in the same list. The list shows when each token was last used.
 
 ### 2. Build the MCP Server
 
@@ -59,7 +39,7 @@ Create or update `~/.claude/claude_desktop_config.json`:
       ],
       "env": {
         "API_URL": "https://admin.keith.is",
-        "SESSION_TOKEN": "your-session-token-here"
+        "SESSION_TOKEN": "dpl_your-api-token-here"
       }
     }
   }
@@ -88,7 +68,7 @@ The MCP server requires two environment variables:
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `SESSION_TOKEN` | Yes | None | A long-lived session token from the database. See "Create a Session Token" above. |
+| `SESSION_TOKEN` | Yes | None | An API token from the admin panel. See "Create an API Token" above. |
 | `API_URL` | No | `https://admin.keith.is` | The base URL of your admin API (without trailing slash). Use `http://localhost:3000` for local testing. |
 
 ## Tools Available
@@ -332,14 +312,11 @@ Gets or replaces the directories copied into a site's build context before it bu
 
 ## Troubleshooting
 
-### "Session token invalid" or "Unauthorized" errors
+### "Unauthorized" errors
 
 1. Verify the `SESSION_TOKEN` env var is set correctly in `claude_desktop_config.json`
-2. Check that the session token exists in the database:
-   ```bash
-   sqlite3 ~/.deploy/deploy.db "SELECT token FROM sessions WHERE token='your-token-here';"
-   ```
-3. If the token is missing, create a new one (see "Create a Session Token")
+2. Check that the token is still listed under **Settings → API Tokens** in the admin panel. A revoked token stops working right away.
+3. If the value is a dashboard session token rather than a `dpl_` API token, it expired after 7 days. Create an API token instead (see "Create an API Token")
 
 ### "Site not found"
 
@@ -384,22 +361,17 @@ SESSION_TOKEN=your-token-here API_URL=https://admin.keith.is bun packages/mcp/di
 
 The server will print to stderr when connected. To send commands, you need an MCP client library (e.g., Claude Code itself, or a Node.js MCP test harness).
 
-### Session Token Management
+### API Token Management
 
-Session tokens are stored in the database and have no expiration. To rotate:
+API tokens are managed under **Settings → API Tokens** in the admin panel, which lists each token's name, creation date, and last use. Only a hash of each token is stored, so a lost token can't be recovered: revoke it and create a new one.
 
-```bash
-# Delete the old token
-sqlite3 ~/.deploy/deploy.db "DELETE FROM sessions WHERE token='old-token';"
+API tokens are accepted only in the `Authorization: Bearer` header, and they can't create or revoke other tokens; that takes a dashboard login. The endpoints behind the panel:
 
-# Create a new one (see "Create a Session Token" above)
-```
-
-To list all active sessions:
-
-```bash
-sqlite3 ~/.deploy/deploy.db "SELECT token, created_at FROM sessions;"
-```
+| Endpoint | Description |
+| --- | --- |
+| `GET /api/tokens` | List tokens (`id`, `name`, `created_at`, `last_used_at`) |
+| `POST /api/tokens` with `{ "name": "..." }` | Create a token; the response includes `token`, once |
+| `DELETE /api/tokens/:id` | Revoke a token |
 
 ### Monitoring
 
