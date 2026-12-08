@@ -23,6 +23,13 @@ interface Settings {
   sleep_after_minutes_default?: number;
 }
 
+interface ApiToken {
+  id: string;
+  name: string;
+  created_at: string;
+  last_used_at: string | null;
+}
+
 interface VersionInfo {
   commit: string;
   branch: string;
@@ -49,6 +56,9 @@ class DeploySettings extends HTMLElement {
   private sites: Site[] = [];
   private loading = true;
   private saving = false;
+  private apiTokens: ApiToken[] = [];
+  // Value of the token just created; the server never returns it again
+  private createdToken: { name: string; token: string } | null = null;
   private version: VersionInfo | null = null;
   private updateInfo: UpdateInfo | null = null;
   private updateStatus: UpdateStatus = { status: "idle" };
@@ -69,10 +79,11 @@ class DeploySettings extends HTMLElement {
 
   async loadData() {
     try {
-      const [settingsRes, sitesRes, versionRes] = await Promise.all([
+      const [settingsRes, sitesRes, versionRes, tokensRes] = await Promise.all([
         fetch("/api/settings"),
         fetch("/api/sites"),
         fetch("/api/system/version"),
+        fetch("/api/tokens"),
       ]);
 
       if (settingsRes.ok) {
@@ -83,6 +94,9 @@ class DeploySettings extends HTMLElement {
       }
       if (versionRes.ok) {
         this.version = await versionRes.json();
+      }
+      if (tokensRes.ok) {
+        this.apiTokens = await tokensRes.json();
       }
     } catch (error) {
       console.error("Failed to load data:", error);
@@ -353,6 +367,164 @@ class DeploySettings extends HTMLElement {
     await this.saveGitHubToken("");
   }
 
+  async createApiToken(name: string) {
+    this.saving = true;
+    this.render();
+
+    try {
+      const response = await fetch("/api/tokens", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ name }),
+      });
+
+      if (response.ok) {
+        const { token, ...info } = await response.json();
+        this.apiTokens = [info, ...this.apiTokens];
+        this.createdToken = { name: info.name, token };
+      } else {
+        const result = await response.json().catch(() => null);
+        showToast(result?.error || "Failed to create API token.", 'error');
+      }
+    } catch (error) {
+      console.error("Failed to create API token:", error);
+      showToast("Failed to create API token.", 'error');
+    } finally {
+      this.saving = false;
+      this.render();
+    }
+  }
+
+  async revokeApiToken(id: string) {
+    const token = this.apiTokens.find((t) => t.id === id);
+    if (!token) return;
+
+    const confirmed = await showConfirm(
+      'Revoke API Token',
+      `Revoke "${token.name}"? Anything using this token stops working right away.`
+    );
+    if (!confirmed) return;
+
+    this.saving = true;
+    this.render();
+
+    try {
+      const response = await fetch(`/api/tokens/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+
+      if (response.ok) {
+        this.apiTokens = this.apiTokens.filter((t) => t.id !== id);
+        showToast("API token revoked.", 'success');
+      } else {
+        showToast("Failed to revoke API token.", 'error');
+      }
+    } catch (error) {
+      console.error("Failed to revoke API token:", error);
+      showToast("Failed to revoke API token.", 'error');
+    } finally {
+      this.saving = false;
+      this.render();
+    }
+  }
+
+  async copyCreatedToken() {
+    if (!this.createdToken) return;
+    try {
+      await navigator.clipboard.writeText(this.createdToken.token);
+      showToast("Token copied.", 'success');
+    } catch {
+      showToast("Couldn't copy. Select the token and copy it by hand.", 'error');
+    }
+  }
+
+  renderApiTokens(): string {
+    const created = this.createdToken;
+    return `
+      <div class="settings-section">
+        <h3 class="settings-section-title">API Tokens</h3>
+        <p class="text-muted mb-4">
+          Tokens let the MCP server and scripts use the API without a dashboard login.
+          They don't expire; revoke one to turn it off.
+        </p>
+        ${
+          created
+            ? `
+          <div class="token-created">
+            <p>
+              <strong>${escapeHtml(created.name)}</strong> is ready.
+              Copy it now; it won't be shown again.
+            </p>
+            <div class="domain-input-row">
+              <input
+                type="text"
+                id="created-token-value"
+                class="form-input token-value"
+                value="${escapeHtml(created.token)}"
+                aria-label="New API token"
+                readonly
+              >
+              <button id="copy-created-token-btn" class="btn btn-primary">Copy</button>
+              <button id="dismiss-created-token-btn" class="btn">Done</button>
+            </div>
+          </div>
+        `
+            : ""
+        }
+        <form id="create-token-form" class="domain-input-row">
+          <input
+            type="text"
+            id="token-name-input"
+            class="form-input"
+            placeholder="What will use it? (e.g. Claude MCP on laptop)"
+            aria-label="Token name"
+            maxlength="100"
+            autocomplete="off"
+            required
+            ${this.saving ? "disabled" : ""}
+          >
+          <button type="submit" class="btn btn-primary" ${
+            this.saving ? "disabled" : ""
+          }>
+            Create token
+          </button>
+        </form>
+        ${
+          this.apiTokens.length > 0
+            ? `
+          <ul class="token-list">
+            ${this.apiTokens
+              .map(
+                (token) => `
+              <li class="token-row">
+                <div>
+                  <div class="token-name">${escapeHtml(token.name)}</div>
+                  <div class="form-hint">
+                    Created ${new Date(token.created_at).toLocaleDateString()},
+                    ${
+                      token.last_used_at
+                        ? `last used ${new Date(token.last_used_at).toLocaleString()}`
+                        : "never used"
+                    }
+                  </div>
+                </div>
+                <button class="btn revoke-token-btn" data-token-id="${escapeHtml(token.id)}" ${
+                  this.saving ? "disabled" : ""
+                }>Revoke</button>
+              </li>
+            `
+              )
+              .join("")}
+          </ul>
+        `
+            : ""
+        }
+      </div>
+    `;
+  }
+
   async saveSleepSetting(key: string, value: string | boolean | number) {
     this.saving = true;
     this.render();
@@ -535,6 +707,8 @@ class DeploySettings extends HTMLElement {
           }
         </div>
       </div>
+
+      ${this.renderApiTokens()}
 
       <div class="settings-section">
         <h3 class="settings-section-title">Build Resources</h3>
@@ -741,6 +915,32 @@ class DeploySettings extends HTMLElement {
         .domain-input-row .form-input {
           flex: 1;
         }
+        .token-created {
+          padding: var(--space-3);
+          border: 1px solid var(--border);
+          margin-bottom: var(--space-4);
+          display: grid;
+          gap: var(--space-3);
+        }
+        .token-value {
+          font-family: var(--font-mono);
+        }
+        .token-list {
+          list-style: none;
+          padding: 0;
+          margin: var(--space-4) 0 0;
+        }
+        .token-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: var(--space-3);
+          padding: var(--space-3) 0;
+          border-top: 1px solid var(--border);
+        }
+        .token-name {
+          font-weight: 500;
+        }
         .build-settings-grid {
           display: grid;
           gap: var(--space-4);
@@ -863,6 +1063,33 @@ class DeploySettings extends HTMLElement {
       this.clearGitHubToken();
     });
 
+    this.querySelector("#create-token-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const input = this.querySelector("#token-name-input") as HTMLInputElement;
+      const name = input?.value.trim();
+      if (name) {
+        this.createApiToken(name);
+      } else {
+        showToast("Name the token so you can tell it apart later.", 'error');
+      }
+    });
+
+    this.querySelector("#copy-created-token-btn")?.addEventListener("click", () => {
+      this.copyCreatedToken();
+    });
+
+    this.querySelector("#dismiss-created-token-btn")?.addEventListener("click", () => {
+      this.createdToken = null;
+      this.render();
+    });
+
+    this.querySelectorAll(".revoke-token-btn").forEach((button) => {
+      button.addEventListener("click", () => {
+        const id = (button as HTMLElement).dataset.tokenId;
+        if (id) this.revokeApiToken(id);
+      });
+    });
+
     this.querySelector("#save-database-url-btn")?.addEventListener("click", () => {
       const input = this.querySelector("#database-url-input") as HTMLInputElement;
       const value = input?.value.trim();
@@ -943,6 +1170,14 @@ class DeploySettings extends HTMLElement {
       this.triggerUpdate();
     });
   }
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 customElements.define("deploy-settings", DeploySettings);
