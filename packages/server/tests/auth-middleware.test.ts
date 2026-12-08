@@ -38,6 +38,7 @@ const mockShareLink = {
 let mockSessionFindByToken: ReturnType<typeof mock>;
 let mockSiteFindByName: ReturnType<typeof mock>;
 let mockShareLinkFindByToken: ReturnType<typeof mock>;
+let mockApiTokenVerify: ReturnType<typeof mock>;
 
 await mockModuleScoped("@keithk/deploy-core", () => {
   mockSessionFindByToken = mock((token: string) => {
@@ -64,7 +65,12 @@ await mockModuleScoped("@keithk/deploy-core", () => {
     return null;
   });
 
+  mockApiTokenVerify = mock((token: string) => token === "dpl_valid-api-token");
+
   return {
+    apiTokenModel: {
+      verify: mockApiTokenVerify,
+    },
     sessionModel: {
       findByToken: mockSessionFindByToken,
     },
@@ -156,6 +162,32 @@ describe("requireAuth", () => {
     const response = requireAuth(request);
     expect(response).toBeInstanceOf(Response);
     expect(response?.status).toBe(401);
+  });
+
+  test("returns null for a valid API token in the Authorization header", () => {
+    const request = new Request("http://localhost/api/sites", {
+      headers: { authorization: "Bearer dpl_valid-api-token" },
+    });
+    expect(requireAuth(request)).toBeNull();
+  });
+
+  test("returns 401 Response for an unknown API token", () => {
+    const request = new Request("http://localhost/api/sites", {
+      headers: { authorization: "Bearer dpl_revoked" },
+    });
+    expect(requireAuth(request)?.status).toBe(401);
+  });
+
+  test("does not accept an API token as a cookie or query param", () => {
+    const cookieRequest = new Request("http://localhost/api/sites", {
+      headers: { cookie: "session=dpl_valid-api-token" },
+    });
+    expect(requireAuth(cookieRequest)?.status).toBe(401);
+
+    const queryRequest = new Request(
+      "http://localhost/api/sites?token=dpl_valid-api-token"
+    );
+    expect(requireAuth(queryRequest)?.status).toBe(401);
   });
 });
 

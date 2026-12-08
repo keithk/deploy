@@ -1,7 +1,12 @@
 // ABOUTME: Authentication middleware for dashboard requests.
 // ABOUTME: Handles session validation, site access control, and cookie management.
 
-import { sessionModel, siteModel, shareLinkModel } from "@keithk/deploy-core";
+import {
+  apiTokenModel,
+  sessionModel,
+  siteModel,
+  shareLinkModel,
+} from "@keithk/deploy-core";
 
 function getCookie(request: Request, name: string): string | null {
   const cookieHeader = request.headers.get("cookie");
@@ -65,12 +70,21 @@ export function validateSession(token: string | null): boolean {
 }
 
 /**
- * Middleware to require authentication.
+ * Check for a valid API token in the Authorization Bearer header.
+ * API tokens are for non-browser clients, so cookies and query params never carry one.
+ */
+export function hasValidApiToken(request: Request): boolean {
+  const bearerToken = getBearerToken(request);
+  return bearerToken !== null && apiTokenModel.verify(bearerToken);
+}
+
+/**
+ * Middleware to require authentication by dashboard session or API token.
  * Returns a 401 Response if not authenticated, null if OK to proceed.
  */
 export function requireAuth(request: Request): Response | null {
   const token = getSessionFromRequest(request);
-  if (!validateSession(token)) {
+  if (!validateSession(token) && !hasValidApiToken(request)) {
     return new Response("Unauthorized", {
       status: 401,
       headers: {

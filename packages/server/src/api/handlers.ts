@@ -18,6 +18,7 @@ import { handleAuthApi } from "./auth";
 import { handleComposeApi } from "./compose";
 import { handleGetServerStatus } from "./server-status";
 import { handleDeployGroupsApi } from "./deploy-groups";
+import { handleTokensApi } from "./tokens";
 import { checkCsrfOrigin, requireAuth } from "../middleware/auth";
 
 /**
@@ -418,6 +419,12 @@ export async function handleApiRequest(
   // Route to settings API
   if (firstPart === "settings") {
     return handleSettingsApi(request);
+  }
+
+  // Route to API tokens
+  if (firstPart === "tokens") {
+    const tokensResponse = await handleTokensApi(request, path);
+    if (tokensResponse) return tokensResponse;
   }
 
   // Route to GitHub API
