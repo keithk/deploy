@@ -40,59 +40,12 @@ class DeployToast extends HTMLElement {
   }
 
   render() {
-    const borderColor =
-      this.type === 'error' ? 'var(--state-error)' :
-      this.type === 'success' ? 'var(--state-running)' :
-      'var(--accent)';
-
-    const textColor =
-      this.type === 'error' ? 'var(--state-error)' :
-      this.type === 'success' ? 'var(--state-running)' :
-      'var(--text)';
-
     this.innerHTML = `
-      <div class="toast" role="status" aria-live="polite">
+      <div class="toast toast--${this.type}" role="status" aria-live="polite">
+        <span class="toast-indicator" aria-hidden="true"></span>
         <span class="toast-message">${this.escapeHtml(this.message)}</span>
         <button class="toast-close" aria-label="Dismiss">&times;</button>
       </div>
-      <style>
-        .toast {
-          display: flex;
-          align-items: center;
-          gap: var(--space-3);
-          padding: var(--space-3) var(--space-4);
-          background: var(--bg);
-          border: 1px solid ${borderColor};
-          color: ${textColor};
-          font-family: var(--font-mono);
-          font-size: var(--text-sm);
-          max-width: 420px;
-          opacity: 0;
-          transform: translateX(100%);
-          transition: opacity 0.2s ease, transform 0.2s ease;
-          pointer-events: auto;
-        }
-        .toast-visible {
-          opacity: 1;
-          transform: translateX(0);
-        }
-        .toast-message {
-          flex: 1;
-          word-break: break-word;
-        }
-        .toast-close {
-          border: none;
-          background: none;
-          color: var(--muted);
-          cursor: pointer;
-          font-size: var(--text-lg);
-          padding: 0;
-          line-height: 1;
-        }
-        .toast-close:hover {
-          color: var(--text);
-        }
-      </style>
     `;
 
     this.querySelector('.toast-close')?.addEventListener('click', () => this.dismiss());

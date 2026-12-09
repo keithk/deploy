@@ -109,17 +109,18 @@ class DeployServer extends HTMLElement {
   }
 
   renderProgress(label: string, usage: number): string {
-    const filled = Math.round((Math.min(100, Math.max(0, usage)) / 100) * 16);
+    const clamped = Math.min(100, Math.max(0, usage));
+    const modifier = clamped >= 90 ? ' server-stat-progress--high' : clamped >= 75 ? ' server-stat-progress--warn' : '';
     return `
       <div
-        class="server-stat-progress"
+        class="server-stat-progress${modifier}"
         role="progressbar"
         aria-label="${label}"
         aria-valuemin="0"
         aria-valuemax="100"
-        aria-valuenow="${usage}"
+        aria-valuenow="${clamped.toFixed(1)}"
       >
-        <span class="ascii-fill">${'█'.repeat(filled)}</span><span class="ascii-track">${'░'.repeat(16 - filled)}</span>
+        <span style="width: ${Math.max(clamped, 1.5).toFixed(1)}%"></span>
       </div>
     `;
   }
@@ -142,28 +143,30 @@ class DeployServer extends HTMLElement {
 
   renderRecentDeployments(): string {
     if (this.deployments.length === 0) {
-      return '<div class="server-deployments-empty">&gt; NO DEPLOYMENTS RECORDED</div>';
+      return '<div class="server-deployments-empty">No deployments recorded yet.</div>';
     }
 
     return this.deployments.map((deployment) => {
       const failed = deployment.status === 'failed' || deployment.status === 'rolled_back';
       const complete = deployment.status === 'completed';
-      const status = failed ? 'FAILED' : complete ? 'SUCCESS' : 'RUNNING';
+      const statusLabel = failed ? 'Failed' : complete ? 'Completed' : 'Running';
+      const pillClass = failed ? 'status-pill--error' : complete ? 'status-pill--running' : 'status-pill--building';
       const detail = failed
         ? deployment.error_message || 'deployment failed'
-        : `deploy-${deployment.site_name}:latest · blue-green · ${this.formatDeploymentDuration(deployment)}`;
+        : `${deployment.site_name} · blue-green · ${this.formatDeploymentDuration(deployment)}`;
       const time = new Date(deployment.started_at).toLocaleTimeString([], {
         hour: 'numeric',
         minute: '2-digit',
       });
 
       return `
-        <div class="server-deployment-row deployment-${status.toLowerCase()}">
-          <span class="server-deployment-dot">●</span>
+        <div class="server-deployment-row">
           <span class="server-deployment-time">${time}</span>
           <a href="/sites/${deployment.site_id}" class="server-deployment-site" data-route>${this.escapeHtml(deployment.site_name)}</a>
           <span class="server-deployment-detail">${this.escapeHtml(detail)}</span>
-          <span class="server-deployment-status">${status}</span>
+          <span class="server-deployment-status">
+            <span class="status-pill ${pillClass}"><span class="status-dot" aria-hidden="true"></span>${statusLabel}</span>
+          </span>
         </div>
       `;
     }).join('');
@@ -206,12 +209,12 @@ class DeployServer extends HTMLElement {
       : host.platform.charAt(0).toUpperCase() + host.platform.slice(1);
 
     this.innerHTML = `
-      <div class="page-header server-page-header">
+      <div class="page-header">
         <div class="server-title-group">
-          <h1 class="page-title">SERVER</h1>
-          <span class="server-online">● ONLINE</span>
+          <h1 class="page-title">Server</h1>
+          <span class="status-pill status-pill--running"><span class="status-dot" aria-hidden="true"></span>Online</span>
         </div>
-        <span class="server-updated">updated ${new Date(this.stats.recorded_at).toLocaleTimeString()}</span>
+        <span class="server-updated">Updated ${new Date(this.stats.recorded_at).toLocaleTimeString()}</span>
       </div>
 
       ${this.error ? `<div class="server-refresh-error">${this.error} Showing the latest available values.</div>` : ''}
@@ -239,24 +242,31 @@ class DeployServer extends HTMLElement {
             <div class="server-stat-detail">${this.formatBytes(host.disk.used_bytes)} / ${this.formatBytes(host.disk.total_bytes)}</div>
           ` : `
             <div class="server-stat-value server-stat-unavailable">Unavailable</div>
-            <div class="server-stat-detail"><span>Storage path could not be read</span></div>
+            <div class="server-stat-detail">Storage path could not be read</div>
           `}
         </section>
 
         <section class="server-stat-card server-stat-uptime">
           <h2>Uptime</h2>
           <div class="server-stat-value">${this.formatDuration(host.uptime_seconds)}</div>
-          <div class="server-stat-host">host ${host.hostname}</div>
-          <div class="server-stat-detail">${platformName} ${host.release}</div>
+          <div class="server-stat-host">${this.escapeHtml(host.hostname)}</div>
+          <div class="server-stat-detail">${platformName} ${this.escapeHtml(host.release)}</div>
         </section>
       </div>
 
-      <section class="terminal-frame server-deployments" aria-label="Recent deployments">
-        <div class="terminal-frame-title"><span>┌─ RECENT DEPLOYMENTS</span><span class="terminal-frame-line" aria-hidden="true"></span><span>─┐</span></div>
-        <div class="server-deployments-list">
-          ${this.renderRecentDeployments()}
+      <section class="panel" aria-label="Recent deployments">
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <h2 class="panel-title">Recent Deployments</h2>
+            <span class="count-pill">${this.deployments.length}</span>
+          </div>
+          <a href="/deployments" class="btn btn-sm btn-ghost" data-route>View all &rarr;</a>
         </div>
-        <div class="terminal-frame-bottom"><span>└</span><span class="terminal-frame-line" aria-hidden="true"></span><span>┘</span></div>
+        <div class="server-deployments-scroll">
+          <div class="server-deployments-list">
+            ${this.renderRecentDeployments()}
+          </div>
+        </div>
       </section>
     `;
   }

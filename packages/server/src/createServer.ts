@@ -174,26 +174,53 @@ function isAdminSubdomain(host: string, projectDomain: string): boolean {
 function authPageStyles(): string {
   return `
     <style>
-      :root { --font-mono: "JetBrains Mono", monospace; --accent: #e91e8c; --accent-hover: #d11a7a; }
-      :root, [data-theme="light"] { --bg: #ffffff; --bg-surface: #f8f8f8; --border: #e0e0e0; --text: #1a1a1a; --text-muted: #6b6b6b; }
-      [data-theme="dark"] { --bg: #0a0a0a; --bg-surface: #141414; --border: #2a2a2a; --text: #f0f0f0; --text-muted: #888888; }
+      :root {
+        --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      :root, [data-theme="light"] {
+        color-scheme: light;
+        --bg: oklch(97.2% 0.003 265);
+        --surface: oklch(100% 0 0);
+        --border: oklch(89.5% 0.006 265);
+        --text: oklch(20% 0.014 265);
+        --muted: oklch(50% 0.010 265);
+        --accent: oklch(55% 0.22 352);
+        --accent-hover: oklch(49% 0.22 352);
+        --error: oklch(54% 0.20 25);
+        --error-bg: oklch(54% 0.20 25 / 0.10);
+        --shadow: 0 8px 24px oklch(20% 0.01 265 / 0.08);
+      }
+      [data-theme="dark"] {
+        color-scheme: dark;
+        --bg: oklch(15.5% 0.008 265);
+        --surface: oklch(19.5% 0.009 265);
+        --border: oklch(28.5% 0.011 265);
+        --text: oklch(93% 0.005 265);
+        --muted: oklch(63% 0.010 265);
+        --accent: oklch(66% 0.21 352);
+        --accent-hover: oklch(71% 0.20 352);
+        --error: oklch(67% 0.19 22);
+        --error-bg: oklch(67% 0.19 22 / 0.14);
+        --shadow: 0 12px 32px oklch(5% 0.01 265 / 0.45);
+      }
       * { box-sizing: border-box; margin: 0; padding: 0; }
-      body { font-family: var(--font-mono); background: var(--bg); color: var(--text); display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+      body { font-family: var(--font-sans); background: var(--bg); color: var(--text); display: flex; justify-content: center; align-items: center; min-height: 100vh; -webkit-font-smoothing: antialiased; }
       .auth-container { width: 100%; max-width: 380px; padding: 24px; }
-      .auth-brand { text-align: center; margin-bottom: 32px; }
-      .auth-brand-name { font-size: 20px; font-weight: 700; letter-spacing: -0.5px; }
-      .auth-brand-accent { color: var(--accent); }
-      .auth-card { background: var(--bg-surface); border: 1px solid var(--border); border-radius: 8px; padding: 24px; }
-      .auth-card h2 { font-size: 16px; font-weight: 600; margin-bottom: 4px; }
-      .auth-card p { font-size: 12px; color: var(--text-muted); margin-bottom: 20px; }
-      label { display: block; font-size: 12px; font-weight: 500; margin-bottom: 6px; }
-      input[type="password"] { width: 100%; padding: 8px 12px; font-family: var(--font-mono); font-size: 14px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); outline: none; }
-      input[type="password"]:focus { border-color: var(--accent); }
+      .auth-brand { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 24px; }
+      .auth-brand svg { width: 28px; height: 28px; border-radius: 6px; }
+      .auth-brand-name { font-size: 19px; font-weight: 700; letter-spacing: -0.025em; }
+      .auth-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 24px; box-shadow: var(--shadow); }
+      .auth-card h2 { font-size: 16px; font-weight: 600; margin-bottom: 4px; letter-spacing: -0.01em; }
+      .auth-card p { font-size: 13px; color: var(--muted); margin-bottom: 20px; }
+      label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 6px; }
+      input[type="password"] { width: 100%; height: 38px; padding: 0 12px; font-family: var(--font-mono); font-size: 14px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; color: var(--text); outline: none; transition: border-color 140ms ease; }
+      input[type="password"]:focus { border-color: var(--accent); background: var(--surface); }
       .field { margin-bottom: 16px; }
-      .btn-primary { width: 100%; padding: 10px; font-family: var(--font-mono); font-size: 13px; font-weight: 600; background: var(--accent); color: white; border: none; border-radius: 6px; cursor: pointer; }
+      .btn-primary { width: 100%; height: 38px; font-family: var(--font-sans); font-size: 13px; font-weight: 600; background: var(--accent); color: #ffffff; border: none; border-radius: 6px; cursor: pointer; transition: background 140ms ease; }
       .btn-primary:hover { background: var(--accent-hover); }
       .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
-      .error { color: #ef4444; font-size: 12px; margin-bottom: 12px; display: none; }
+      .error { color: var(--error); background: var(--error-bg); border: 1px solid color-mix(in oklch, var(--error) 35%, transparent); border-radius: 6px; padding: 8px 10px; font-size: 12.5px; margin-bottom: 14px; display: none; }
       .error.visible { display: block; }
     </style>`;
 }
@@ -207,10 +234,10 @@ function renderLoginPage(): string {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Login - Deploy</title>
+  <title>Sign in · deploy</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   ${authPageStyles()}
   <script>
     (function() {
@@ -224,7 +251,8 @@ function renderLoginPage(): string {
 <body>
   <div class="auth-container">
     <div class="auth-brand">
-      <span class="auth-brand-name">deploy<span class="auth-brand-accent">.</span></span>
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#171316"/><path fill="#e84488" fill-rule="evenodd" d="M7 14h4v-4h7V5h5v22H7V14Zm4 3v6h7v-6h-7Z"/><path fill="#45d7e8" d="M23 5h4v4h-4z"/></svg>
+      <span class="auth-brand-name">deploy</span>
     </div>
     <div class="auth-card">
       <h2>Sign in</h2>
@@ -283,10 +311,10 @@ function renderSetupPage(): string {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Setup - Deploy</title>
+  <title>Setup · deploy</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   ${authPageStyles()}
   <script>
     (function() {
@@ -300,7 +328,8 @@ function renderSetupPage(): string {
 <body>
   <div class="auth-container">
     <div class="auth-brand">
-      <span class="auth-brand-name">deploy<span class="auth-brand-accent">.</span></span>
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#171316"/><path fill="#e84488" fill-rule="evenodd" d="M7 14h4v-4h7V5h5v22H7V14Zm4 3v6h7v-6h-7Z"/><path fill="#45d7e8" d="M23 5h4v4h-4z"/></svg>
+      <span class="auth-brand-name">deploy</span>
     </div>
     <div class="auth-card">
       <h2>Welcome to Deploy</h2>

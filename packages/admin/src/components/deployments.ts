@@ -175,8 +175,9 @@ class DeployDeployments extends HTMLElement {
   render() {
     this.innerHTML = `
       <div class="page-header">
-        <div class="flex items-center gap-3">
+        <div>
           <h1 class="page-title">Deployments</h1>
+          <p class="page-subtitle">Live rollout status and recent deployment history across all sites.</p>
         </div>
       </div>
 
@@ -192,7 +193,12 @@ class DeployDeployments extends HTMLElement {
   renderActiveSection(): string {
     return `
       <div class="deployments-section deployments-active">
-        <h2 class="section-title">In Progress</h2>
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <h2 class="panel-title">In Progress</h2>
+            <span class="count-pill">${this.activeDeployments.length}</span>
+          </div>
+        </div>
         <div class="deployments-list">
           ${this.activeDeployments.map(d => this.renderDeploymentRow(d, true)).join('')}
         </div>

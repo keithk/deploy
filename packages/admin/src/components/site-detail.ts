@@ -822,51 +822,60 @@ class DeploySiteDetail extends HTMLElement {
     const safeHost = this.escapeHtml(`${subdomain}.${domain}`);
     const safeSiteUrl = this.escapeHtml(siteUrl);
     const siteState = this.site.status === "running"
-      ? "LIVE"
+      ? "Live"
       : this.site.status === "sleeping"
-        ? "ASLEEP"
-        : this.site.status.toUpperCase();
-    const deploymentMode = this.site.type === "compose" ? "compose" : "blue-green";
+        ? "Sleeping"
+        : this.site.status === "building"
+          ? "Building"
+          : this.site.status === "waking"
+            ? "Waking"
+            : this.site.status === "error"
+              ? "Failed"
+              : "Stopped";
+    const deploymentMode = this.site.type === "compose" ? "Compose" : "Blue-green";
 
     this.innerHTML = `
-      <a href="/" class="back-link" data-route>&larr; SITES</a>
+      <a href="/" class="back-link" data-route>&larr; Back to Sites</a>
 
       <div class="site-detail-header">
         <div class="site-detail-info">
-          <span class="site-detail-prefix">┌ SITE:</span>
-          <h1 class="site-detail-title">${safeName}</h1>
-          <span class="site-detail-state status-${this.site.status}">● ${siteState}</span>
+          <div class="site-detail-title-row">
+            <h1 class="site-detail-title">${safeName}</h1>
+            <span class="status-pill status-pill--${this.site.status}">
+              <span class="status-dot" aria-hidden="true"></span>${siteState}
+            </span>
+          </div>
           <div class="site-detail-meta">
-            <a href="${safeSiteUrl}" target="_blank">${safeHost}</a>
-            <span>· PORT ${this.site.port ?? "--"}</span>
-            <span>· ${deploymentMode}</span>
+            <a href="${safeSiteUrl}" target="_blank" rel="noopener noreferrer" class="site-detail-link">${safeHost} &#8599;</a>
+            <span class="meta-chip">Port ${this.site.port ?? "—"}</span>
+            <span class="meta-chip">${deploymentMode}</span>
           </div>
         </div>
         <div class="site-detail-actions">
-          <button class="btn btn-primary" id="redeploy-btn">REDEPLOY</button>
-          <a href="${safeSiteUrl}" target="_blank" class="btn">OPEN</a>
+          <a href="${safeSiteUrl}" target="_blank" rel="noopener noreferrer" class="btn">Open &#8599;</a>
+          <button class="btn btn-primary" id="redeploy-btn">Redeploy</button>
         </div>
       </div>
 
-      <div class="tabs">
+      <div class="tabs" role="tablist">
         <button class="tab ${
           this.activeTab === "deploys" ? "active" : ""
-        }" data-tab="deploys">DEPLOYS</button>
+        }" data-tab="deploys" role="tab" aria-selected="${this.activeTab === "deploys"}">Deploys</button>
         <button class="tab ${
           this.activeTab === "build" ? "active" : ""
-        }" data-tab="build">BUILD LOGS</button>
+        }" data-tab="build" role="tab" aria-selected="${this.activeTab === "build"}">Build Logs</button>
         <button class="tab ${
           this.activeTab === "runtime" ? "active" : ""
-        }" data-tab="runtime">RUNTIME LOGS</button>
+        }" data-tab="runtime" role="tab" aria-selected="${this.activeTab === "runtime"}">Runtime Logs</button>
         <button class="tab ${
           this.activeTab === "environment" ? "active" : ""
-        }" data-tab="environment">ENVIRONMENT</button>
+        }" data-tab="environment" role="tab" aria-selected="${this.activeTab === "environment"}">Environment</button>
         <button class="tab ${
           this.activeTab === "settings" ? "active" : ""
-        }" data-tab="settings">SETTINGS</button>
+        }" data-tab="settings" role="tab" aria-selected="${this.activeTab === "settings"}">Settings</button>
         <button class="tab ${
           this.activeTab === "metrics" ? "active" : ""
-        }" data-tab="metrics">METRICS</button>
+        }" data-tab="metrics" role="tab" aria-selected="${this.activeTab === "metrics"}">Metrics</button>
       </div>
 
       <div class="tab-content">
@@ -1009,48 +1018,51 @@ class DeploySiteDetail extends HTMLElement {
   }
 
   private renderLogEntries(): string {
-    return `
-      ${
-        this.logs.length === 0
-          ? '<p class="text-muted">No logs available</p>'
-          : ""
-      }
-      ${this.logs
-        .map((log) => {
-          const isError =
-            log.content.toLowerCase().includes("error") ||
-            log.content.includes("[ERROR]");
-          const isSuccess =
-            log.content.toLowerCase().includes("complete") ||
-            log.content.toLowerCase().includes("success");
-          const lineClass = isError ? "error" : isSuccess ? "success" : "";
-          const time = new Date(log.timestamp).toLocaleTimeString();
+    if (this.logs.length === 0) {
+      return '<div class="log-empty">No logs recorded yet.</div>';
+    }
 
-          return `
+    return this.logs
+      .map((log) => {
+        const isError =
+          log.content.toLowerCase().includes("error") ||
+          log.content.includes("[ERROR]");
+        const isSuccess =
+          log.content.toLowerCase().includes("complete") ||
+          log.content.toLowerCase().includes("success");
+        const lineClass = isError ? "error" : isSuccess ? "success" : "";
+        const time = new Date(log.timestamp).toLocaleTimeString([], {
+          hour12: false,
+        });
+
+        return `
           <div class="log-line ${lineClass}">
-            <span class="log-time">[${this.escapeHtml(time)}]</span>
+            <span class="log-time">${this.escapeHtml(time)}</span>
             <span class="log-content">${this.escapeHtml(log.content)}</span>
           </div>
         `;
-        })
-        .join("")}
-      <div class="terminal-log-prompt" aria-hidden="true"><span>&gt;</span><i class="terminal-cursor"></i></div>
-    `;
+      })
+      .join("");
   }
 
   renderLogsTab(): string {
-    const title = this.activeTab === "runtime" ? "RUNTIME STREAM" : "BUILD STREAM";
+    const title = this.activeTab === "runtime" ? "Runtime Logs" : "Build Logs";
 
     return `
-      <div class="logs-header">
-        <span class="logs-title">── ${title} ── tail -f ·</span>
-        <button class="log-refresh ${this.autoRefresh ? "active" : ""}" id="auto-refresh-btn">
-          auto-refresh ${this.autoRefresh ? "ON" : "OFF"}
-        </button>
-        <span class="logs-title">──</span>
-      </div>
-      <div class="logs-container">
-        ${this.renderLogEntries()}
+      <div class="logs-panel">
+        <div class="logs-header">
+          <div class="logs-title-group">
+            <span class="logs-title">${title}</span>
+            <span class="logs-count">${this.logs.length} line${this.logs.length === 1 ? "" : "s"}</span>
+          </div>
+          <button class="log-refresh ${this.autoRefresh ? "active" : ""}" id="auto-refresh-btn">
+            <span class="log-refresh-dot" aria-hidden="true"></span>
+            Auto-refresh ${this.autoRefresh ? "On" : "Off"}
+          </button>
+        </div>
+        <div class="logs-container">
+          ${this.renderLogEntries()}
+        </div>
       </div>
     `;
   }
@@ -1060,62 +1072,65 @@ class DeploySiteDetail extends HTMLElement {
     const hasSystemVars = this.systemEnvVars.length > 0;
 
     return `
-      <div class="settings-section">
-        <h3 class="settings-section-title">User Variables</h3>
+      <div class="settings-stack">
+        <div class="settings-section">
+          <h3 class="settings-section-title">User Variables</h3>
+          <p class="text-muted mb-4">Custom environment variables injected into this site at build and runtime.</p>
+          ${
+            !hasUserVars
+              ? '<p class="text-muted">No user-defined environment variables.</p>'
+              : `<div class="env-table">
+              ${this.userEnvVars
+                .map(
+                  (env) => `
+                <div class="env-row">
+                  <div class="env-cell env-key">${this.escapeHtml(env.key)}</div>
+                  <div class="env-cell env-value">&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</div>
+                  <div class="env-actions">
+                    <button class="btn btn-sm btn-ghost" data-edit-key="${this.escapeHtml(
+                      env.key
+                    )}">Edit</button>
+                    <button class="btn btn-sm btn-ghost btn-danger" data-delete-key="${this.escapeHtml(
+                      env.key
+                    )}">Delete</button>
+                  </div>
+                </div>
+              `
+                )
+                .join("")}
+            </div>`
+          }
+          <div class="mt-4">
+            <button class="btn" id="add-env-btn">+ Add Variable</button>
+          </div>
+        </div>
+
         ${
-          !hasUserVars
-            ? '<p class="text-muted">No user-defined environment variables</p>'
-            : `<div class="env-table">
-            ${this.userEnvVars
+          hasSystemVars
+            ? `
+        <div class="settings-section">
+          <h3 class="settings-section-title">System Variables</h3>
+          <p class="text-muted mb-4">Automatically configured by the platform and read-only.</p>
+          <div class="env-table">
+            ${this.systemEnvVars
               .map(
                 (env) => `
               <div class="env-row">
                 <div class="env-cell env-key">${this.escapeHtml(env.key)}</div>
-                <div class="env-cell env-value">&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</div>
-                <div class="env-cell">
-                  <button class="btn btn-sm btn-ghost" data-edit-key="${this.escapeHtml(
-                    env.key
-                  )}">Edit</button>
-                  <button class="btn btn-sm btn-ghost btn-danger" data-delete-key="${this.escapeHtml(
-                    env.key
-                  )}">Delete</button>
-                </div>
+                <div class="env-cell env-value">${this.escapeHtml(
+                  env.value
+                )}</div>
+                <div class="env-cell"></div>
               </div>
             `
               )
               .join("")}
-          </div>`
+          </div>
+        </div>
+        `
+            : ""
         }
-        <div class="mt-4">
-          <button class="btn" id="add-env-btn">+ Add Variable</button>
-        </div>
       </div>
-
-      ${
-        hasSystemVars
-          ? `
-      <div class="settings-section">
-        <h3 class="settings-section-title">System Variables</h3>
-        <p class="text-muted mb-4">These are automatically set by the platform and cannot be modified.</p>
-        <div class="env-table">
-          ${this.systemEnvVars
-            .map(
-              (env) => `
-            <div class="env-row">
-              <div class="env-cell env-key">${this.escapeHtml(env.key)}</div>
-              <div class="env-cell env-value">${this.escapeHtml(
-                env.value
-              )}</div>
-              <div class="env-cell"></div>
-            </div>
-          `
-            )
-            .join("")}
-        </div>
-      </div>
-      `
-          : ""
-      }
     `;
   }
 
@@ -1166,6 +1181,7 @@ class DeploySiteDetail extends HTMLElement {
     const hasGitUrl = this.site?.git_url || this.site?.gitUrl;
 
     return `
+      <div class="settings-stack">
       <div class="settings-section">
         <h3 class="settings-section-title">Visibility</h3>
         <div class="form-radio-group">
@@ -1269,9 +1285,9 @@ class DeploySiteDetail extends HTMLElement {
             ${this.getCustomDomains()
               .map(
                 (domain) => `
-              <div class="env-row">
+              <div class="env-row env-row--two-col">
                 <div class="env-cell env-key">${this.escapeHtml(domain)}</div>
-                <div class="env-cell">
+                <div class="env-actions">
                   <button class="btn btn-sm btn-ghost btn-danger" data-remove-domain="${this.escapeHtml(
                     domain
                   )}">Remove</button>
@@ -1282,7 +1298,7 @@ class DeploySiteDetail extends HTMLElement {
               .join("")}
           </div>`
         }
-        <div class="form-group mt-4" style="display: flex; gap: var(--space-2);">
+        <div class="domain-input-row mt-4">
           <input type="text" id="custom-domain-input" class="form-input" placeholder="example.com">
           <button class="btn" id="add-domain-btn">Add</button>
         </div>
@@ -1309,7 +1325,7 @@ class DeploySiteDetail extends HTMLElement {
                     ? `git ${source.source}${source.branch ? ` (${source.branch})` : ""}`
                     : `path ${source.source}`
                 )}</div>
-                <div class="env-cell">
+                <div class="env-actions">
                   <button class="btn btn-sm btn-ghost btn-danger" data-remove-build-source="${this.escapeHtml(
                     source.dest
                   )}">Remove</button>
@@ -1320,8 +1336,8 @@ class DeploySiteDetail extends HTMLElement {
               .join("")}
           </div>`
         }
-        <div class="form-group mt-4" style="display: flex; gap: var(--space-2); flex-wrap: wrap;">
-          <select id="build-source-type" class="form-input" style="flex: 0 0 auto;">
+        <div class="domain-input-row mt-4">
+          <select id="build-source-type" class="form-select" style="width: auto;">
             <option value="git">Git repo</option>
             <option value="path">Server path</option>
           </select>
@@ -1336,6 +1352,7 @@ class DeploySiteDetail extends HTMLElement {
         <h3 class="settings-section-title">Danger Zone</h3>
         <p class="text-muted mb-4">Permanently delete this site and all associated data.</p>
         <button class="btn btn-danger" id="delete-btn">Delete Site</button>
+      </div>
       </div>
     `;
   }

@@ -1,5 +1,5 @@
-// ABOUTME: One row in the CRT sites table.
-// ABOUTME: Displays state, current resource usage, deployment recency, and quick actions.
+// ABOUTME: One row in the sites dashboard table.
+// ABOUTME: Displays site identity, live status pill, resource meters, deploy recency, and quick actions.
 
 import { showToast } from './toast.js';
 
@@ -29,6 +29,14 @@ class DeploySiteCard extends HTMLElement {
     return this.getAttribute('status') || 'stopped';
   }
 
+  get subdomain(): string {
+    return this.getAttribute('subdomain') || this.siteName;
+  }
+
+  get domain(): string {
+    return this.getAttribute('domain') || '';
+  }
+
   get cpuPercent(): number | null {
     return this.readPercent('cpu-pct');
   }
@@ -50,36 +58,44 @@ class DeploySiteCard extends HTMLElement {
 
   statusLabel(): string {
     switch (this.status) {
-      case 'running': return 'LIVE';
-      case 'building': return 'BUILDING';
-      case 'sleeping': return 'ASLEEP';
-      case 'error': return 'FAILED';
-      default: return 'STOPPED';
+      case 'running': return 'Live';
+      case 'building': return 'Building';
+      case 'sleeping': return 'Sleeping';
+      case 'error': return 'Failed';
+      default: return 'Stopped';
     }
   }
 
-  renderMeter(value: number | null): string {
+  renderMeter(value: number | null, kind: 'cpu' | 'mem'): string {
     if (value === null) {
-      return '<span class="ascii-meter"><span class="ascii-track">░░░░░░░░</span> <span class="metric-value">--</span></span>';
+      return '<span class="resource-meter-empty">—</span>';
     }
 
-    const filled = Math.round((value / 100) * 8);
+    const tone = value >= 90 ? 'high' : value >= 75 ? 'warn' : kind;
     return `
-      <span class="ascii-meter" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value}">
-        <span class="ascii-fill">${'█'.repeat(filled)}</span><span class="ascii-track">${'░'.repeat(8 - filled)}</span>
-        <span class="metric-value">${value.toFixed(1)}%</span>
-      </span>
+      <div class="resource-meter" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value.toFixed(1)}">
+        <div class="resource-meter-track">
+          <span class="resource-meter-fill resource-meter-fill--${tone}" style="width: ${Math.max(value, 2).toFixed(1)}%"></span>
+        </div>
+        <span class="resource-meter-value">${value.toFixed(1)}%</span>
+      </div>
     `;
   }
 
   formatLastDeployment(): string {
     const value = this.getAttribute('last-deployed-at');
-    if (!value) return 'NEVER';
+    if (!value) return 'Never';
     const elapsedSeconds = Math.max(0, Math.floor((Date.now() - new Date(value).getTime()) / 1_000));
-    if (elapsedSeconds < 60) return `${elapsedSeconds}s AGO`;
-    if (elapsedSeconds < 3_600) return `${Math.floor(elapsedSeconds / 60)}m AGO`;
-    if (elapsedSeconds < 86_400) return `${Math.floor(elapsedSeconds / 3_600)}h AGO`;
-    return `${Math.floor(elapsedSeconds / 86_400)}d AGO`;
+    if (elapsedSeconds < 60) return `${elapsedSeconds}s ago`;
+    if (elapsedSeconds < 3_600) return `${Math.floor(elapsedSeconds / 60)}m ago`;
+    if (elapsedSeconds < 86_400) return `${Math.floor(elapsedSeconds / 3_600)}h ago`;
+    return `${Math.floor(elapsedSeconds / 86_400)}d ago`;
+  }
+
+  escapeHtml(text: string): string {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
   }
 
   async handleRedeploy() {
@@ -104,19 +120,26 @@ class DeploySiteCard extends HTMLElement {
 
   render() {
     const isSleeping = this.status === 'sleeping';
+    const host = this.domain ? `${this.subdomain}.${this.domain}` : this.subdomain;
 
     this.innerHTML = `
       <div class="site-row status-${this.status}${isSleeping ? ' site-row-sleeping' : ''}">
-        <span class="site-status-dot" aria-hidden="true">●</span>
-        <a href="/sites/${this.siteId}" class="site-name" data-route>${this.siteName}</a>
-        <span class="site-state">${this.statusLabel()}</span>
-        ${this.renderMeter(this.cpuPercent)}
-        ${this.renderMeter(this.memoryPercent)}
+        <div class="site-identity">
+          <a href="/sites/${this.siteId}" class="site-name" data-route>${this.escapeHtml(this.siteName)}</a>
+          <span class="site-host">${this.escapeHtml(host)}</span>
+        </div>
+        <div>
+          <span class="status-pill status-pill--${this.status}">
+            <span class="status-dot" aria-hidden="true"></span>${this.statusLabel()}
+          </span>
+        </div>
+        ${this.renderMeter(this.cpuPercent, 'cpu')}
+        ${this.renderMeter(this.memoryPercent, 'mem')}
         <span class="site-last-deploy">${this.formatLastDeployment()}</span>
-        <span class="site-actions">
-          <a href="/sites/${this.siteId}?tab=build" class="site-command" data-route>[LOG]</a>
-          <button class="site-command" id="redeploy-btn">[RUN]</button>
-        </span>
+        <div class="site-actions">
+          <a href="/sites/${this.siteId}?tab=build" class="btn btn-sm btn-ghost" data-route>Logs</a>
+          <button class="btn btn-sm" id="redeploy-btn">Redeploy</button>
+        </div>
       </div>
     `;
 

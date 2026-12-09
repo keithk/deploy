@@ -567,9 +567,13 @@ class DeploySettings extends HTMLElement {
 
     this.innerHTML = `
       <div class="page-header">
-        <h1 class="page-title">Settings</h1>
+        <div>
+          <h1 class="page-title">Settings</h1>
+          <p class="page-subtitle">Configure your domain, integrations, API tokens, build resources, and system updates.</p>
+        </div>
       </div>
 
+      <div class="settings-stack">
       <div class="settings-section">
         <h3 class="settings-section-title">Domain</h3>
         <p class="text-muted mb-4">
@@ -722,18 +726,20 @@ class DeploySettings extends HTMLElement {
               CPU Priority (nice level)
               <span class="form-hint">0 = highest priority, 19 = lowest</span>
             </label>
-            <input
-              type="range"
-              id="build-nice-level"
-              class="form-range"
-              min="0"
-              max="19"
-              value="${this.settings.build_nice_level ?? 10}"
-              ${this.saving ? "disabled" : ""}
-            >
-            <span class="range-value">${
-              this.settings.build_nice_level ?? 10
-            }</span>
+            <div class="range-row">
+              <input
+                type="range"
+                id="build-nice-level"
+                class="form-range"
+                min="0"
+                max="19"
+                value="${this.settings.build_nice_level ?? 10}"
+                ${this.saving ? "disabled" : ""}
+              >
+              <span class="range-value">${
+                this.settings.build_nice_level ?? 10
+              }</span>
+            </div>
           </div>
 
           <div class="form-group">
@@ -767,18 +773,20 @@ class DeploySettings extends HTMLElement {
               Build Parallelism
               <span class="form-hint">Max concurrent build operations (1-16)</span>
             </label>
-            <input
-              type="range"
-              id="build-parallelism"
-              class="form-range"
-              min="1"
-              max="8"
-              value="${this.settings.build_max_parallelism ?? 2}"
-              ${this.saving ? "disabled" : ""}
-            >
-            <span class="range-value">${
-              this.settings.build_max_parallelism ?? 2
-            }</span>
+            <div class="range-row">
+              <input
+                type="range"
+                id="build-parallelism"
+                class="form-range"
+                min="1"
+                max="8"
+                value="${this.settings.build_max_parallelism ?? 2}"
+                ${this.saving ? "disabled" : ""}
+              >
+              <span class="range-value">${
+                this.settings.build_max_parallelism ?? 2
+              }</span>
+            </div>
           </div>
         </div>
 
@@ -906,130 +914,7 @@ class DeploySettings extends HTMLElement {
           }
         </div>
       </div>
-
-      <style>
-        .domain-input-row {
-          display: flex;
-          gap: var(--space-3);
-        }
-        .domain-input-row .form-input {
-          flex: 1;
-        }
-        .token-created {
-          padding: var(--space-3);
-          border: 1px solid var(--border);
-          margin-bottom: var(--space-4);
-          display: grid;
-          gap: var(--space-3);
-        }
-        .token-value {
-          font-family: var(--font-mono);
-        }
-        .token-list {
-          list-style: none;
-          padding: 0;
-          margin: var(--space-4) 0 0;
-        }
-        .token-row {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: var(--space-3);
-          padding: var(--space-3) 0;
-          border-top: 1px solid var(--border);
-        }
-        .token-name {
-          font-weight: 500;
-        }
-        .build-settings-grid {
-          display: grid;
-          gap: var(--space-4);
-        }
-        .form-group {
-          display: flex;
-          flex-direction: column;
-          gap: var(--space-2);
-        }
-        .form-label {
-          font-weight: 500;
-          display: flex;
-          flex-direction: column;
-          gap: var(--space-1);
-        }
-        .form-hint {
-          font-weight: 400;
-          font-size: 0.85em;
-          color: var(--muted);
-        }
-        .form-range {
-          width: 100%;
-          max-width: 300px;
-        }
-        .range-value {
-          font-family: var(--font-mono);
-          font-size: 0.9em;
-          color: var(--muted);
-        }
-        .form-select {
-          padding: var(--space-2) var(--space-3);
-          border: 1px solid var(--border);
-          background: var(--bg);
-          font-size: 1rem;
-          max-width: 300px;
-        }
-        .mt-4 {
-          margin-top: var(--space-4);
-        }
-        .update-actions {
-          display: flex;
-          gap: var(--space-3);
-        }
-        .update-available {
-          padding: var(--space-3);
-          background: color-mix(in oklch, var(--state-building) 10%, var(--bg));
-          border: 1px solid var(--state-building);
-          margin-bottom: var(--space-3);
-        }
-        .update-progress {
-          display: flex;
-          align-items: center;
-          gap: var(--space-3);
-          padding: var(--space-3);
-          background: var(--surface);
-          border: 1px solid var(--border);
-          margin-bottom: var(--space-3);
-        }
-        .update-spinner {
-          width: 20px;
-          height: 20px;
-          border: 2px solid var(--border);
-          border-top-color: var(--text);
-          border-radius: 50%;
-          animation: spin 1s linear infinite;
-        }
-        @keyframes spin {
-          to { transform: rotate(360deg); }
-        }
-        .update-success {
-          padding: var(--space-3);
-          background: color-mix(in oklch, var(--state-running) 10%, var(--bg));
-          border: 1px solid var(--state-running);
-          margin-bottom: var(--space-3);
-          color: var(--state-running);
-        }
-        .update-error {
-          padding: var(--space-3);
-          background: color-mix(in oklch, var(--state-error) 8%, var(--bg));
-          border: 1px solid var(--state-error);
-          margin-bottom: var(--space-3);
-          color: var(--state-error);
-        }
-        code {
-          font-family: var(--font-mono);
-          background: var(--surface);
-          padding: 2px 6px;
-        }
-      </style>
+      </div>
     `;
 
     // Add event listeners

@@ -1,5 +1,5 @@
-// ABOUTME: Persistent CRT status ticker shown beneath list-style views.
-// ABOUTME: Derives live-site and daily-deployment summaries from existing APIs.
+// ABOUTME: Persistent bottom status bar shown beneath top-level dashboard views.
+// ABOUTME: Summarizes daily deployments, live site count, host load/memory, and failures.
 
 interface TickerSite {
   name: string;
@@ -69,10 +69,10 @@ class DeployStatusTicker extends HTMLElement {
 
   relativeTime(isoDate: string): string {
     const seconds = Math.max(0, Math.floor((Date.now() - new Date(isoDate).getTime()) / 1_000));
-    if (seconds < 60) return `${seconds}s`;
-    if (seconds < 3_600) return `${Math.floor(seconds / 60)}m`;
-    if (seconds < 86_400) return `${Math.floor(seconds / 3_600)}h`;
-    return `${Math.floor(seconds / 86_400)}d`;
+    if (seconds < 60) return `${seconds}s ago`;
+    if (seconds < 3_600) return `${Math.floor(seconds / 60)}m ago`;
+    if (seconds < 86_400) return `${Math.floor(seconds / 3_600)}h ago`;
+    return `${Math.floor(seconds / 86_400)}d ago`;
   }
 
   escapeHtml(text: string): string {
@@ -98,13 +98,15 @@ class DeployStatusTicker extends HTMLElement {
 
     this.innerHTML = `
       <footer class="status-ticker" aria-label="Platform status">
-        <span><strong>▲${todaysDeployments.length}</strong> DEPLOYS TODAY</span>
-        <span>${liveSites}/${this.sites.length} LIVE</span>
-        ${lastDeployment ? `<span class="ticker-last">LAST: <strong class="ticker-bright">${this.escapeHtml(lastDeployment.site_name)}</strong> ${this.relativeTime(lastDeployment.started_at)}</span>` : ''}
-        <span>LOAD ${load}</span>
-        <span>MEM ${memory}</span>
-        ${failures.length > 0 ? `<span class="ticker-failure">${failures.length} FAILURE${failures.length === 1 ? '' : 'S'}: ${this.escapeHtml(failures[0].site_name)}</span>` : '<span class="ticker-ok">NO FAILURES</span>'}
-        <span class="ticker-clock"><span id="ticker-clock"></span><i class="terminal-cursor" aria-hidden="true"></i></span>
+        <span class="ticker-item"><span class="ticker-dot" aria-hidden="true"></span><strong>${liveSites}/${this.sites.length}</strong> live</span>
+        <span class="ticker-item"><strong>${todaysDeployments.length}</strong> deploys today</span>
+        ${lastDeployment ? `<span class="ticker-item ticker-last">Last: <strong>${this.escapeHtml(lastDeployment.site_name)}</strong> ${this.relativeTime(lastDeployment.started_at)}</span>` : ''}
+        <span class="ticker-item">Load <strong>${load}</strong></span>
+        <span class="ticker-item">Mem <strong>${memory}</strong></span>
+        ${failures.length > 0
+          ? `<span class="ticker-item ticker-failure">${failures.length} failed today (${this.escapeHtml(failures[0].site_name)})</span>`
+          : '<span class="ticker-item ticker-ok">All clear</span>'}
+        <span class="ticker-clock" id="ticker-clock"></span>
       </footer>
     `;
   }

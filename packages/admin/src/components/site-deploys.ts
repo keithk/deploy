@@ -175,7 +175,20 @@ class DeploySiteDeploys extends HTMLElement {
       return;
     }
 
+    const legendHtml = STEP_ORDER.map(
+      (step) => `
+        <span class="waterfall-legend-item">
+          <span class="waterfall-legend-dot waterfall-legend-dot--${step}" aria-hidden="true"></span>
+          <span>${STEP_LABEL[step]}</span>
+        </span>
+      `
+    ).join("");
+
     this.innerHTML = `
+      <div class="waterfall-legend" aria-label="Deployment step legend">
+        <span class="waterfall-legend-label">Steps</span>
+        ${legendHtml}
+      </div>
       <div class="waterfall-list">
         ${this.deployments.map((d) => this.renderCard(d)).join("")}
       </div>
@@ -205,21 +218,25 @@ class DeploySiteDeploys extends HTMLElement {
         ? "waterfall-card--failed"
         : ""
     }">
-        <button class="waterfall-header" data-toggle-deploy="${deployment.id}">
+        <button class="waterfall-header" data-toggle-deploy="${deployment.id}" aria-expanded="${expanded}">
           <div class="waterfall-header-main">
             ${statusBadge}
             <span class="waterfall-duration">${totalDuration}</span>
             ${commitChip}
             <span class="waterfall-time">${startTime}</span>
           </div>
-          <span class="waterfall-caret">${expanded ? "▾" : "▸"}</span>
+          <span class="waterfall-caret ${expanded ? "waterfall-caret--open" : ""}" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4"/></svg>
+          </span>
         </button>
 
-        ${
-          isLegacy
-            ? `<div class="waterfall-bar waterfall-bar--legacy" title="Step timing not recorded for this deploy"></div>`
-            : bar
-        }
+        <div class="waterfall-bar-wrap">
+          ${
+            isLegacy
+              ? `<div class="waterfall-bar waterfall-bar--legacy" title="Step timing not recorded for this deploy"></div>`
+              : bar
+          }
+        </div>
 
         ${
           expanded
@@ -277,8 +294,9 @@ class DeploySiteDeploys extends HTMLElement {
         : `<span class="waterfall-step-icon waterfall-step-icon--running">⏵</span>`;
     return `
       <div class="waterfall-step waterfall-step--${status} waterfall-step--${step.name}">
-        <span class="waterfall-step-duration">${duration}</span>
+        <span class="waterfall-step-dot" aria-hidden="true"></span>
         <span class="waterfall-step-name">${STEP_LABEL[step.name]}</span>
+        <span class="waterfall-step-duration">${duration}</span>
         ${icon}
         ${
           errorMessage && status === "failed"

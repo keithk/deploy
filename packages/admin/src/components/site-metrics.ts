@@ -148,6 +148,15 @@ class DeploySiteMetrics extends HTMLElement {
 
     const firstTs = new Date(this.samples[0].recorded_at).toLocaleTimeString();
     const lastTs = new Date(this.samples[this.samples.length - 1].recorded_at).toLocaleTimeString();
+    const latest = this.samples[this.samples.length - 1];
+    const latestCpu = `${latest.cpu_pct.toFixed(1)}%`;
+    const formatMem = (bytes: number) =>
+      bytes >= 1_073_741_824
+        ? `${(bytes / 1_073_741_824).toFixed(2)} GiB`
+        : `${(bytes / 1_048_576).toFixed(0)} MiB`;
+    const latestMem = latest.mem_limit_bytes > 0
+      ? `${formatMem(latest.mem_bytes)} / ${formatMem(latest.mem_limit_bytes)}`
+      : formatMem(latest.mem_bytes);
 
     this.innerHTML = `
       <div class="metrics-root">
@@ -159,20 +168,28 @@ class DeploySiteMetrics extends HTMLElement {
         </div>
 
         <div class="metrics-panel">
-          <div class="metrics-panel-label">CPU %</div>
+          <div class="metrics-panel-header">
+            <div class="metrics-panel-label">CPU Usage</div>
+            <div class="metrics-panel-reading">${latestCpu}</div>
+          </div>
           ${cpuChart}
         </div>
 
         <div class="metrics-panel">
-          <div class="metrics-panel-label">Memory</div>
+          <div class="metrics-panel-header">
+            <div class="metrics-panel-label">Memory</div>
+            <div class="metrics-panel-reading">${latestMem}</div>
+          </div>
           ${memChart}
         </div>
 
         <div class="metrics-panel">
-          <div class="metrics-panel-label">Network I/O</div>
-          <div class="metrics-legend">
-            <span class="metrics-legend-rx">rx</span>
-            <span class="metrics-legend-tx">tx</span>
+          <div class="metrics-panel-header">
+            <div class="metrics-panel-label">Network I/O</div>
+            <div class="metrics-legend">
+              <span class="metrics-legend-rx">rx</span>
+              <span class="metrics-legend-tx">tx</span>
+            </div>
           </div>
           ${netChart}
         </div>
@@ -259,6 +276,16 @@ class DeploySiteMetrics extends HTMLElement {
     `;
   }
 
+  private gridLines(x0: number, x1: number, y0: number, y1: number): string {
+    const midY = (y0 + y1) / 2;
+    return [y0, midY, y1]
+      .map(
+        (y) =>
+          `<line class="metrics-grid-line" x1="${x0}" x2="${x1}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" />`
+      )
+      .join("");
+  }
+
   private svgWrapper(inner: string): string {
     return `<svg class="metrics-chart" viewBox="0 0 ${CHART_WIDTH} ${CHART_HEIGHT}" preserveAspectRatio="none" aria-hidden="true">${inner}</svg>`;
   }
@@ -282,6 +309,7 @@ class DeploySiteMetrics extends HTMLElement {
     const xLabels = this.xAxisLabels(this.samples, x0, x1, y1);
 
     return this.svgWrapper(`
+      ${this.gridLines(x0, x1, y0, y1)}
       <path class="metrics-area metrics-area-cpu" d="${areaPath}"/>
       <path class="metrics-line metrics-line-cpu" d="${linePath}" fill="none"/>
       ${yLabels}
@@ -312,6 +340,7 @@ class DeploySiteMetrics extends HTMLElement {
     const xLabels = this.xAxisLabels(this.samples, x0, x1, y1);
 
     return this.svgWrapper(`
+      ${this.gridLines(x0, x1, y0, y1)}
       <path class="metrics-area metrics-area-mem" d="${areaPath}"/>
       <path class="metrics-line metrics-line-mem" d="${linePath}" fill="none"/>
       ${yLabels}
@@ -364,6 +393,7 @@ class DeploySiteMetrics extends HTMLElement {
     const xLabels = this.xAxisLabels(deltaSamples, x0, x1, y1);
 
     return this.svgWrapper(`
+      ${this.gridLines(x0, x1, y0, y1)}
       <path class="metrics-line metrics-line-rx" d="${rxPath}" fill="none"/>
       <path class="metrics-line metrics-line-tx" d="${txPath}" fill="none"/>
       ${yLabels}

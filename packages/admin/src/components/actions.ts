@@ -102,7 +102,10 @@ class DeployActions extends HTMLElement {
 
     this.innerHTML = `
       <div class="page-header">
-        <h1 class="page-title">Actions</h1>
+        <div>
+          <h1 class="page-title">Actions</h1>
+          <p class="page-subtitle">Scheduled and manual scripts discovered from your sites' <code>.deploy/actions/</code> folders.</p>
+        </div>
       </div>
 
       <div class="actions-list">
@@ -136,89 +139,6 @@ class DeployActions extends HTMLElement {
           </div>
         `).join('')}
       </div>
-
-      <style>
-        .actions-list {
-          display: flex;
-          flex-direction: column;
-          border: 1px solid var(--border-strong);
-        }
-        .action-row {
-          display: flex;
-          align-items: center;
-          gap: var(--space-4);
-          padding: var(--space-4);
-          border-bottom: 1px solid var(--border);
-          border-left: 2px solid transparent;
-          transition: background 0.15s ease, border-left-color 0.15s ease;
-        }
-        .action-row:last-child {
-          border-bottom: none;
-        }
-        .action-row:hover {
-          background: var(--surface);
-          border-left-color: var(--accent);
-        }
-        .action-status {
-          width: 8px;
-          height: 8px;
-          border-radius: 50%;
-          background: var(--faint);
-          flex-shrink: 0;
-        }
-        .action-status.success {
-          background: var(--state-running);
-        }
-        .action-status.error {
-          background: var(--state-error);
-        }
-        .action-info {
-          flex: 1;
-          min-width: 0;
-        }
-        .action-name-row {
-          display: flex;
-          align-items: center;
-          gap: var(--space-3);
-        }
-        .action-name {
-          font-weight: 500;
-          color: var(--text);
-        }
-        .action-type {
-          font-size: var(--text-xs);
-          color: var(--muted);
-          padding: 2px 6px;
-          background: var(--surface);
-        }
-        .action-meta {
-          display: flex;
-          gap: var(--space-4);
-          margin-top: var(--space-1);
-          font-size: var(--text-xs);
-          color: var(--muted);
-        }
-        .action-actions {
-          display: flex;
-          gap: var(--space-2);
-        }
-        .action-message {
-          font-size: var(--text-xs);
-          color: var(--muted);
-          margin-top: var(--space-2);
-          padding: var(--space-2) var(--space-3);
-          background: var(--surface);
-          border: 1px solid var(--border);
-        }
-        .action-message.success {
-          border-color: var(--state-running);
-          color: var(--state-running);
-        }
-        .action-message.error {
-          border-color: var(--state-error);
-          color: var(--state-error);
-        }
-      </style>
     `;
 
     // Add event listeners for run buttons
