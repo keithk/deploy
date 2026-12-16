@@ -1,3 +1,4 @@
+import { countPageview } from "./pageviews";
 import type { SiteConfig, Site } from "@keithk/deploy-core";
 import type { Server } from "bun";
 
@@ -104,7 +105,9 @@ export async function setupSubdomainRouting(
   }
 
   // Handle the site request
-  return handleSiteRequest(request, site, sites.indexOf(site), mode);
+  const response = await handleSiteRequest(request, site, sites.indexOf(site), mode);
+  countPageview(site.subdomain, request, response);
+  return response;
 }
 
 /**
@@ -403,7 +406,9 @@ export async function serveDatabaseSite(
       throttledUpdateLastRequest(site.id);
     }
     // Proxy to the running container
-    return proxyRequest(request, site.port, server);
+    const response = await proxyRequest(request, site.port, server);
+    countPageview(site.name, request, response);
+    return response;
   }
 
   // Wake sleeping sites — fire and forget, show wake screen with polling
