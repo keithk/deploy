@@ -65,7 +65,7 @@ function getProjectDomain(): string {
  * True when the request arrived directly from loopback without an X-Forwarded-For hop
  * (e.g. Caddy on-demand TLS check or local systemd/rolling-deploy health probe).
  */
-function isDirectLoopbackRequest(request: Request, server: Server<unknown>): boolean {
+function isDirectLoopbackRequest(request: Request, server: Server): boolean {
   if (request.headers.get("x-forwarded-for")) {
     return false;
   }
@@ -521,7 +521,7 @@ export async function createServer({
   rootDir?: string;
   port?: number;
   logLevel?: LogLevel;
-} = {}): Promise<Server<unknown>> {
+} = {}): Promise<Server> {
   if (logLevel !== undefined) {
     setLogLevel(logLevel);
   }

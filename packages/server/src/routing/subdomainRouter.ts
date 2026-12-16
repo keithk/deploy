@@ -2,11 +2,6 @@ import { countPageview } from "./pageviews";
 import type { SiteConfig, Site } from "@keithk/deploy-core";
 import type { Server } from "bun";
 
-// WebSocket data type for proxy connections
-interface WsProxyData {
-  targetWs: WebSocket;
-  targetPort: number;
-}
 import { siteModel, findSiteForHost } from "@keithk/deploy-core";
 import { ActionRegistry } from "../actions/registry";
 import { join, resolve, sep } from "path";
@@ -349,7 +344,7 @@ function generateStatusPage(site: Site): Response {
  * Shared between subdomain/custom-domain routing and root-domain primary site routing.
  */
 export async function serveDatabaseSite(
-  server: Server<WsProxyData>,
+  server: Server,
   request: Request,
   site: Site
 ): Promise<Response> {
@@ -432,7 +427,7 @@ export async function serveDatabaseSite(
  * This is the main entry point for subdomain routing with containerized sites.
  */
 export async function handleSubdomainRequest(
-  server: Server<WsProxyData>,
+  server: Server,
   request: Request,
   projectDomain: string
 ): Promise<Response | null> {

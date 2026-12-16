@@ -231,7 +231,7 @@ export function createWebSocketHandlers() {
  */
 export async function upgradeWebSocket(
   request: Request,
-  server: Server<WsProxyData>,
+  server: Server,
   targetPort: number
 ): Promise<Response | undefined> {
   const url = new URL(request.url);
@@ -334,7 +334,7 @@ export async function upgradeWebSocket(
 export async function proxyRequest(
   request: Request,
   targetPort: number,
-  server?: Server<WsProxyData>
+  server?: Server
 ): Promise<Response> {
   // Handle WebSocket upgrade requests
   if (isWebSocketUpgrade(request)) {

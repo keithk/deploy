@@ -21,11 +21,11 @@ function assertSafeGitArg(value: string, label: string): void {
  * Keep tokens out of command arguments and persisted origin URLs.
  */
 export function getGitAuth(gitUrl: string) {
-  const env: Record<string, string | undefined> = {
-    ...process.env,
-    GIT_TERMINAL_PROMPT: "0",
-    DEPLOY_GITHUB_TOKEN: undefined,
-  };
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && key !== "DEPLOY_GITHUB_TOKEN") env[key] = value;
+  }
+  env.GIT_TERMINAL_PROMPT = "0";
   let parsed: URL;
   try {
     parsed = new URL(gitUrl);
