@@ -16,6 +16,11 @@ import { requireAuth } from "../middleware/auth";
 import { deploySite, cancelActiveSiteDeployments } from "../services/deploy";
 import { wakeSite } from "../services/wake";
 import { attachDatabase, detachDatabase } from "../services/database";
+import {
+  analyticsDashboardUrl,
+  disableAnalytics,
+  enableAnalytics,
+} from "../services/analytics";
 import { teardownSite, getSiteLogs } from "../services/site-ops";
 import { validateBuildSources } from "../services/overlay";
 import { parseComposeFile, ComposeError } from "./compose";
@@ -133,6 +138,16 @@ export async function handleSitesApi(
     return handleDetachDatabase(siteId, request);
   }
 
+  // POST /api/sites/:id/analytics - Register the site with Umami and start tracking it
+  if (method === "POST" && subResource === "analytics") {
+    return handleEnableAnalytics(siteId);
+  }
+
+  // DELETE /api/sites/:id/analytics - Stop tracking; collected data stays in Umami
+  if (method === "DELETE" && subResource === "analytics") {
+    return handleDisableAnalytics(siteId);
+  }
+
   return null;
 }
 
@@ -191,6 +206,40 @@ async function handleDetachDatabase(siteId: string, request: Request): Promise<R
     const message = err instanceof Error ? err.message : String(err);
     return Response.json({ error: message }, { status: 500 });
   }
+}
+
+/**
+ * POST /api/sites/:id/analytics - Start tracking a site
+ */
+async function handleEnableAnalytics(siteId: string): Promise<Response> {
+  const site = siteModel.findById(siteId);
+  if (!site) {
+    return Response.json({ error: "Site not found" }, { status: 404 });
+  }
+
+  try {
+    await enableAnalytics(site);
+    return Response.json({
+      message: "Analytics on. New visits show up right away.",
+      analytics_dashboard_url: analyticsDashboardUrl(site),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return Response.json({ error: message }, { status: 500 });
+  }
+}
+
+/**
+ * DELETE /api/sites/:id/analytics - Stop tracking a site
+ */
+function handleDisableAnalytics(siteId: string): Response {
+  const site = siteModel.findById(siteId);
+  if (!site) {
+    return Response.json({ error: "Site not found" }, { status: 404 });
+  }
+
+  disableAnalytics(site);
+  return Response.json({ message: "Analytics off. Everything collected so far is kept." });
 }
 
 /**
@@ -436,7 +485,10 @@ function handleGetSite(siteId: string): Response {
   if (!site) {
     return Response.json({ error: "Site not found" }, { status: 404 });
   }
-  return Response.json(publicSite(site));
+  return Response.json({
+    ...publicSite(site),
+    analytics_dashboard_url: analyticsDashboardUrl(site),
+  });
 }
 
 const PATCH_ALLOWED_FIELDS = new Set([

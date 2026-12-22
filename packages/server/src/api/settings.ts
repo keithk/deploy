@@ -13,6 +13,11 @@ import {
   getDatabaseServerUrl,
   isPostgresUrl,
 } from "../services/database";
+import {
+  connectAnalytics,
+  disconnectAnalytics,
+  getAnalyticsSite,
+} from "../services/analytics";
 import { getGitHubToken, setGitHubToken } from "../utils/github-token";
 
 /**
@@ -32,6 +37,7 @@ export async function handleSettingsApi(
       domain: settings.domain || process.env.PROJECT_DOMAIN || "localhost",
       github_configured: !!getGitHubToken(),
       ...databaseServerSummary(),
+      analytics_site: getAnalyticsSite()?.name ?? null,
       primary_site: settings.primary_site || null,
       // Build resource settings
       build_nice_level: parseInt(settings.build_nice_level || process.env.BUILD_NICE_LEVEL || "10", 10),
@@ -85,6 +91,22 @@ export async function handleSettingsApi(
           settingsModel.set(DATABASE_URL_SETTING, encrypt(String(body.database_url)));
         } else {
           settingsModel.delete(DATABASE_URL_SETTING);
+        }
+      }
+
+      // Handle analytics: the site running Umami, and the Umami login Deploy registers sites with
+      if (body.analytics !== undefined) {
+        if (body.analytics) {
+          const { site_id, username, password } = body.analytics;
+          if (!site_id || !username || !password) {
+            return Response.json(
+              { error: "analytics needs site_id, username, and password" },
+              { status: 400 }
+            );
+          }
+          await connectAnalytics(String(site_id), String(username), String(password));
+        } else {
+          disconnectAnalytics();
         }
       }
 
@@ -161,6 +183,7 @@ export async function handleSettingsApi(
         domain: settingsModel.get("domain") || process.env.PROJECT_DOMAIN || "localhost",
         github_configured: !!getGitHubToken(),
         ...databaseServerSummary(),
+        analytics_site: getAnalyticsSite()?.name ?? null,
         primary_site: settingsModel.get("primary_site") || null,
         build_nice_level: parseInt(settingsModel.get("build_nice_level") || "10", 10),
         build_io_class: settingsModel.get("build_io_class") || "idle",

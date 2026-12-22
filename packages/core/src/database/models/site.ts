@@ -70,6 +70,7 @@ export interface UpdateSiteData {
   build_sources?: BuildSource[];
   database_name?: string | null;
   database_url?: string | null;
+  analytics_enabled?: boolean;
 }
 
 /**
@@ -128,6 +129,7 @@ export class SiteModel {
       build_sources: JSON.stringify(data.build_sources ?? []),
       database_name: data.database_name ?? null,
       database_url: data.database_url ?? null,
+      analytics_enabled: 0,
     };
 
     const stmt = this.db.prepare(`
@@ -324,6 +326,10 @@ export class SiteModel {
     if (data.database_url !== undefined) {
       updates.push("database_url = ?");
       values.push(data.database_url ? this.encryptEnvVars(data.database_url) : null);
+    }
+    if (data.analytics_enabled !== undefined) {
+      updates.push("analytics_enabled = ?");
+      values.push(data.analytics_enabled ? 1 : 0);
     }
 
     if (updates.length === 0) {

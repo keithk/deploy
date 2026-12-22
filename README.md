@@ -133,6 +133,7 @@ deploy update             # Pull latest code and restart
 - [Custom Domains](docs/custom-domains.md) — Using your own domains
 - [Persistent Storage](docs/persistent-storage.md) — Data that survives redeploys
 - [Databases](docs/databases.md) — Per-site Postgres databases on a server you register
+- [Analytics](docs/analytics.md) — Visits and live visitors with self-hosted Umami
 - [Compose Sites](docs/compose-sites.md) — Multi-service sites from a Docker Compose file
 - [Actions](docs/actions/index.md) — Scheduled tasks, webhooks, and automation
 - [Deployment Guide](docs/DEPLOYMENT.md) — Production deployment details
@@ -165,33 +166,3 @@ For most projects, it just works. It's the replacement that the very smart peopl
 ## License
 
 MIT
-
-## Optional daily pageviews
-
-Set `DEPLOY_PAGEVIEW_SITE=blog` in the **Deploy server** environment and restart
-Deploy. Replace `blog` with the exact Deploy site name (filesystem sites use
-their configured subdomain). Use a unique name, since matching names share a
-counter across domains and deployments. Leave the variable unset to disable
-collection. No Astro changes are needed.
-
-From the running server's working directory, read the last 30 UTC days
-including today with Bun:
-
-```sh
-bun -e '
-  import { Database } from "bun:sqlite";
-  const db = new Database("data/dialup-deploy.db", { readonly: true });
-  console.table(db.query(`
-    SELECT day, site, views FROM daily_pageviews
-    WHERE day >= date("now", "-29 days")
-    ORDER BY day DESC, site
-  `).all());
-'
-```
-
-Each GET returning HTTP 200 with a text/html response from the site adds
-one view. Refreshes, bots and prefetches can count. Cache hits that bypass
-Deploy and failed counter writes are missed. Days without views have no row.
-The table retains daily totals until manually removed, even after disabling
-collection. It stores no URLs, IPs, cookies or visitor identifiers. Existing
-operational logs are separate and unchanged.

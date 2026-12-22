@@ -31,6 +31,7 @@ export interface Site {
   build_sources: string;              // JSON array of BuildSource entries overlaid onto the build context
   database_name: string | null;       // Postgres database + role provisioned for this site, if attached
   database_url: string | null;        // encrypted connection string injected as DATABASE_URL; null when detached
+  analytics_enabled: number;          // SQLite boolean: 0 = false, 1 = true
 }
 
 /** A named collection of sites that can be deployed together. */

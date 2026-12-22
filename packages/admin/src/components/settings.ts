@@ -15,6 +15,7 @@ interface Settings {
   github_configured?: boolean;
   database_configured?: boolean;
   database_server?: string | null;
+  analytics_site?: string | null;
   primary_site?: string | null;
   build_nice_level?: number;
   build_io_class?: "idle" | "best-effort" | "realtime";
@@ -327,6 +328,44 @@ class DeploySettings extends HTMLElement {
     await this.saveDatabaseUrl("");
   }
 
+  /** Saves the analytics connection. The form keeps its values when the login is rejected. */
+  async saveAnalytics(analytics: { site_id: string; username: string; password: string } | null) {
+    const button = this.querySelector<HTMLButtonElement>("#save-analytics-btn");
+    if (button) button.disabled = true;
+
+    try {
+      const response = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ analytics }),
+      });
+      const body = await response.json().catch(() => ({}));
+
+      if (response.ok) {
+        this.settings.analytics_site = body.analytics_site;
+        showToast(analytics ? "Analytics connected." : "Analytics disconnected.", 'success');
+        this.render();
+      } else {
+        showToast(body.error || "Failed to save analytics.", 'error');
+      }
+    } catch (error) {
+      console.error("Failed to save analytics:", error);
+      showToast("Failed to save analytics.", 'error');
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  async disconnectAnalytics() {
+    const confirmed = await showConfirm(
+      'Disconnect Analytics',
+      'Visits stop being counted on every site until you connect again. Everything collected so far stays in Umami.'
+    );
+    if (!confirmed) return;
+    await this.saveAnalytics(null);
+  }
+
   async saveGitHubToken(token: string) {
     this.saving = true;
     this.render();
@@ -553,6 +592,43 @@ class DeploySettings extends HTMLElement {
     }
   }
 
+  renderAnalytics(): string {
+    if (this.settings.analytics_site) {
+      return `
+        <p class="text-muted mb-4">
+          Umami is connected through your <code>${escapeHtml(this.settings.analytics_site)}</code> site. Turn it on for each site under that site's Settings.
+        </p>
+        <button id="disconnect-analytics-btn" class="btn">Disconnect</button>
+      `;
+    }
+
+    return `
+      <p class="text-muted mb-4">
+        Pick the site that runs Umami and give Deploy a login for it. Then you can turn analytics on for any site.
+      </p>
+      <form id="analytics-form">
+        <div class="form-group">
+          <label class="form-label" for="analytics-site">Umami site</label>
+          <select id="analytics-site" name="site_id" class="form-select" required>
+            <option value="">Choose a site</option>
+            ${this.sites
+              .map((site) => `<option value="${site.id}">${escapeHtml(site.name)}</option>`)
+              .join("")}
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="analytics-username">Umami username</label>
+          <input id="analytics-username" name="username" class="form-input" autocomplete="off" required>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="analytics-password">Umami password</label>
+          <input type="password" id="analytics-password" name="password" class="form-input" autocomplete="new-password" required>
+        </div>
+        <button id="save-analytics-btn" class="btn btn-primary">Connect</button>
+      </form>
+    `;
+  }
+
   render() {
     if (this.loading) {
       this.innerHTML = `
@@ -710,6 +786,11 @@ class DeploySettings extends HTMLElement {
               : ""
           }
         </div>
+      </div>
+
+      <div class="settings-section">
+        <h3 class="settings-section-title">Analytics</h3>
+        ${this.renderAnalytics()}
       </div>
 
       ${this.renderApiTokens()}
@@ -983,6 +1064,20 @@ class DeploySettings extends HTMLElement {
       } else {
         showToast("Enter a connection string to save.", 'error');
       }
+    });
+
+    this.querySelector("#analytics-form")?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const fields = new FormData(event.target as HTMLFormElement);
+      this.saveAnalytics({
+        site_id: String(fields.get("site_id")),
+        username: String(fields.get("username")).trim(),
+        password: String(fields.get("password")),
+      });
+    });
+
+    this.querySelector("#disconnect-analytics-btn")?.addEventListener("click", () => {
+      this.disconnectAnalytics();
     });
 
     this.querySelector("#clear-database-url-btn")?.addEventListener("click", () => {

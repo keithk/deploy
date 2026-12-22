@@ -1,4 +1,3 @@
-import { countPageview } from "./pageviews";
 import type { SiteConfig, Site } from "@keithk/deploy-core";
 import type { Server } from "bun";
 
@@ -10,6 +9,7 @@ import { proxyRequest } from "../utils/proxy";
 import { checkSiteAccess } from "../middleware/auth";
 import { renderDeployScreen } from "../pages/deploy-screen";
 import { wakeSite } from "../services/wake";
+import { addTracker, handleTrackerRequest } from "../services/analytics";
 
 // Throttle updateLastRequest to once per minute per site
 const lastRequestCache = new Map<string, number>();
@@ -100,9 +100,7 @@ export async function setupSubdomainRouting(
   }
 
   // Handle the site request
-  const response = await handleSiteRequest(request, site, sites.indexOf(site), mode);
-  countPageview(site.subdomain, request, response);
-  return response;
+  return handleSiteRequest(request, site, sites.indexOf(site), mode);
 }
 
 /**
@@ -393,6 +391,9 @@ export async function serveDatabaseSite(
     return Response.json({ status: site.status });
   }
 
+  const trackerResponse = await handleTrackerRequest(request, site);
+  if (trackerResponse) return trackerResponse;
+
   // Handle based on site status
   // Proxy to container if running, or building (for blue-green deployment where old container still serves)
   if ((site.status === "running" || site.status === "building") && site.port) {
@@ -402,8 +403,7 @@ export async function serveDatabaseSite(
     }
     // Proxy to the running container
     const response = await proxyRequest(request, site.port, server);
-    countPageview(site.name, request, response);
-    return response;
+    return addTracker(request, response, site);
   }
 
   // Wake sleeping sites — fire and forget, show wake screen with polling

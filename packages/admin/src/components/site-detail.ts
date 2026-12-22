@@ -16,6 +16,8 @@ interface Site {
   persistent_storage?: number;
   database_name?: string | null;
   database_attached?: boolean;
+  analytics_enabled?: number;
+  analytics_dashboard_url?: string | null;
   autodeploy?: number;
   sleep_enabled?: number;
   sleep_after_minutes?: number | null;
@@ -463,6 +465,29 @@ class DeploySiteDetail extends HTMLElement {
       console.error("Failed to attach database:", error);
       showToast("Failed to attach database.", 'error');
     }
+  }
+
+  async handleAnalyticsToggle() {
+    if (!this.site) return;
+    const enabling = !this.site.analytics_enabled;
+
+    try {
+      const response = await fetch(`/api/sites/${this.siteId}/analytics`, {
+        method: enabling ? "POST" : "DELETE",
+        credentials: "include",
+      });
+      const body = await response.json().catch(() => ({}));
+      if (response.ok) {
+        this.site.analytics_enabled = enabling ? 1 : 0;
+        showToast(body.message, 'success');
+      } else {
+        showToast(body.error || "Failed to update analytics.", 'error');
+      }
+    } catch (error) {
+      console.error("Failed to update analytics:", error);
+      showToast("Failed to update analytics.", 'error');
+    }
+    this.render();
   }
 
   async handleDetachDatabase(drop: boolean) {
@@ -918,6 +943,9 @@ class DeploySiteDetail extends HTMLElement {
       this.querySelector("#storage-checkbox")?.addEventListener("change", () =>
         this.handleStorageToggle()
       );
+      this.querySelector("#analytics-checkbox")?.addEventListener("change", () =>
+        this.handleAnalyticsToggle()
+      );
       this.querySelector("#attach-db-btn")?.addEventListener("click", () =>
         this.handleAttachDatabase()
       );
@@ -1174,6 +1202,30 @@ class DeploySiteDetail extends HTMLElement {
     `;
   }
 
+  renderAnalyticsSection(): string {
+    const enabled = !!this.site?.analytics_enabled;
+    const dashboardUrl = this.site?.analytics_dashboard_url;
+
+    return `
+      <label class="form-checkbox">
+        <input type="checkbox" id="analytics-checkbox" ${enabled ? "checked" : ""} ${
+          !dashboardUrl && !enabled ? "disabled" : ""
+        }>
+        <span>Count visits to this site</span>
+      </label>
+      <p class="text-muted mt-4">${
+        dashboardUrl
+          ? "Adds a small cookie-free script to this site's pages. No redeploy needed."
+          : `Connect an analytics server in <a href="/settings" data-route>Settings</a> first.`
+      }</p>
+      ${
+        dashboardUrl && enabled
+          ? `<p class="mt-4"><a class="btn" href="${this.escapeHtml(dashboardUrl)}" target="_blank" rel="noopener noreferrer">Open dashboard &#8599;</a></p>`
+          : ""
+      }
+    `;
+  }
+
   renderSettingsTab(): string {
     const isPublic = this.site?.visibility === "public";
     const hasStorage = this.site?.persistent_storage;
@@ -1218,6 +1270,11 @@ class DeploySiteDetail extends HTMLElement {
       <div class="settings-section">
         <h3 class="settings-section-title">Database</h3>
         ${this.renderDatabaseSection()}
+      </div>
+
+      <div class="settings-section">
+        <h3 class="settings-section-title">Analytics</h3>
+        ${this.renderAnalyticsSection()}
       </div>
 
       <div class="settings-section">

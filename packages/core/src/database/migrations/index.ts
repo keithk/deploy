@@ -20,6 +20,7 @@ import * as m015 from "./015-site-databases";
 import * as m016 from "./016-performance-indexes";
 import * as m017 from "./017-api-tokens";
 import * as m018 from "./018-pageviews";
+import * as m019 from "./019-site-analytics";
 
 export interface MigrationEntry {
   name: string;
@@ -47,4 +48,5 @@ export const MIGRATIONS: readonly MigrationEntry[] = [
   { name: "016-performance-indexes", up: m016.up },
   { name: "017-api-tokens", up: m017.up },
   { name: m018.name, up: m018.up },
+  { name: m019.name, up: m019.up },
 ];
