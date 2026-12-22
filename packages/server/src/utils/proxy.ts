@@ -6,7 +6,7 @@ import { processManager } from "./process-manager";
 import type { Server, ServerWebSocket } from "bun";
 
 // Type for WebSocket data passed during upgrade
-interface WsProxyData {
+export interface WsProxyData {
   targetWs: WebSocket;
   targetPort: number;
   clientWs?: ServerWebSocket<WsProxyData>;
@@ -231,7 +231,7 @@ export function createWebSocketHandlers() {
  */
 export async function upgradeWebSocket(
   request: Request,
-  server: Server,
+  server: Server<WsProxyData>,
   targetPort: number
 ): Promise<Response | undefined> {
   const url = new URL(request.url);
@@ -334,7 +334,7 @@ export async function upgradeWebSocket(
 export async function proxyRequest(
   request: Request,
   targetPort: number,
-  server?: Server
+  server?: Server<WsProxyData>
 ): Promise<Response> {
   // Handle WebSocket upgrade requests
   if (isWebSocketUpgrade(request)) {
